@@ -2497,7 +2497,8 @@ bool HloDataflowAnalysis::CanShareOperandBufferWithUser(
     if (user_inserted) {
       auto& pairs = user_it->second;
       for (const auto& operand_and_output_index :
-           alias_info->GetInPlaceInputOutputPairs(user)) {
+           alias_info->GetInPlaceInputOutputPairsImpl(
+               user, /*include_tuple_pairs=*/true)) {
         pairs[operand_and_output_index.second].push_back(
             operand_and_output_index.first);
       }
