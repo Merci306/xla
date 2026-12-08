@@ -60,6 +60,12 @@ register_toolchains("@rules_ml_toolchain//cc:linux_aarch64_linux_aarch64_cuda")
 
 register_toolchains("@rules_ml_toolchain//cc:windows_x86_64_windows_x86_64")
 
+register_toolchains("@rules_ml_toolchain//cc:linux_x86_64_linux_x86_64_libcxx_runtimes")
+
+register_toolchains("@rules_ml_toolchain//cc:linux_x86_64_linux_aarch64_libcxx_runtimes")
+
+register_toolchains("@rules_ml_toolchain//cc:linux_aarch64_linux_aarch64_libcxx_runtimes")
+
 # Initialize hermetic Python
 load("//third_party/py:python_init_rules.bzl", "python_init_rules")
 

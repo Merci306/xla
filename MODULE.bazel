@@ -58,9 +58,9 @@ bazel_dep(name = "rules_ml_toolchain")
 # echo "sha256-${HASH}"
 archive_override(
     module_name = "rules_ml_toolchain",
-    integrity = "sha256-VuIdIxMiIjt8o9XWVUYUCScNI0/hkLEOXmKreEQOiKs=",
-    strip_prefix = "rules_ml_toolchain-32f682250b7dec0dcce6fcfcd1b945f07cee9cb2",
-    urls = ["https://github.com/google-ml-infra/rules_ml_toolchain/archive/32f682250b7dec0dcce6fcfcd1b945f07cee9cb2.tar.gz"],
+    integrity = "sha256-K3HqTRa0+TlT1Ni5zO15iZ4gZ3QNYTsq5OP2VCtKEq4=",
+    strip_prefix = "rules_ml_toolchain-328e876a03659c5d59c990140b8b40dab0298ad1",
+    urls = ["https://github.com/yuriivcs/rules_ml_toolchain/archive/328e876a03659c5d59c990140b8b40dab0298ad1.tar.gz"],
 )
 
 # TODO: Upstream the patch?
@@ -338,6 +338,12 @@ register_toolchains("@rules_ml_toolchain//cc:linux_x86_64_linux_aarch64")
 register_toolchains("@rules_ml_toolchain//cc:linux_aarch64_linux_aarch64")
 
 register_toolchains("@rules_ml_toolchain//cc:linux_aarch64_linux_aarch64_cuda")
+
+register_toolchains("@rules_ml_toolchain//cc:linux_x86_64_linux_x86_64_libcxx_runtimes")
+
+register_toolchains("@rules_ml_toolchain//cc:linux_x86_64_linux_aarch64_libcxx_runtimes")
+
+register_toolchains("@rules_ml_toolchain//cc:linux_aarch64_linux_aarch64_libcxx_runtimes")
 
 # TODO(yuriit): Remove dev_dependency once rules_ml_toolchain is updated in downstream projects.
 register_toolchains(
