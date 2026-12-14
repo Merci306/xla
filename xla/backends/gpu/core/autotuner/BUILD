@@ -87,6 +87,8 @@ cc_library(
         "//xla/backends/core/autotuner:backends_proto_cc",
         "//xla/backends/core/autotuner:codegen_backend",
         "//xla/backends/gpu/codegen/triton:support",
+        "//xla/backends/gpu/codegen/triton:triton_build_config",
+        "//xla/backends/gpu/codegen/triton:triton_version",
         "//xla/backends/gpu/hlo/analysis/cost_model:fusion_analysis_cache",
         "//xla/backends/gpu/hlo/analysis/cost_model:gpu_indexing_performance_model",
         "//xla/codegen/tiling:tiling_util",
@@ -111,7 +113,6 @@ cc_library(
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@llvm-project//mlir:IR",
-        "@triton//:triton_version",
     ],
 )
 
@@ -445,6 +446,8 @@ cc_library(
         "//xla/backends/core/autotuner:backends_proto_cc",
         "//xla/backends/core/autotuner:codegen_backend",
         "//xla/backends/gpu/codegen/triton:support",
+        "//xla/backends/gpu/codegen/triton:triton_build_config",
+        "//xla/backends/gpu/codegen/triton:triton_version",
         "//xla/backends/gpu/core/autotuner/triton:cost_model_config_optimization",
         "//xla/backends/gpu/core/autotuner/triton:dot_search_space",
         "//xla/backends/gpu/core/autotuner/triton:triton_configs",
@@ -481,7 +484,6 @@ cc_library(
         "@com_google_absl//absl/time",
         "@com_google_absl//absl/types:span",
         "@com_google_protobuf//:protobuf",
-        "@triton//:triton_version",
     ],
 )
 
@@ -685,6 +687,7 @@ cc_library(
         "//xla/backends/core:mlir_context_pool",
         "//xla/backends/core/autotuner:backends_proto_cc",
         "//xla/backends/core/autotuner:codegen_backend",
+        "//xla/backends/gpu/codegen/triton:triton_build_config",
         "//xla/backends/gpu/hlo/transforms:block_scaling_rewriter",
         "//xla/backends/gpu/hlo/transforms:cublas_pad_for_gemms",
         "//xla/backends/gpu/hlo/transforms:dot_algorithm_rewriter",
@@ -835,6 +838,7 @@ cc_library(
         "//xla/backends/core:mlir_context_pool",
         "//xla/backends/core/autotuner:backends_proto_cc",
         "//xla/backends/core/autotuner:codegen_backend",
+        "//xla/backends/gpu/codegen/triton:triton_build_config",
         "//xla/backends/gpu/hlo/transforms:dot_algorithm_rewriter",
         "//xla/backends/gpu/hlo/transforms:gemm_rewriter",
         "//xla/backends/gpu/hlo/transforms:scaled_dot_rewriter",

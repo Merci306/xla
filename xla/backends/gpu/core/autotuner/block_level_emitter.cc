@@ -31,9 +31,10 @@ limitations under the License.
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
-#include "triton/Version.h"
 #include "xla/backends/core/autotuner/codegen_backend.h"
 #include "xla/backends/gpu/codegen/triton/support.h"
+#include "xla/backends/gpu/codegen/triton/triton_build_config.h"
+#include "xla/backends/gpu/codegen/triton/triton_version.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/gpu_indexing_performance_model.h"
 #include "xla/codegen/tiling/tiling_util.h"
 #include "xla/codegen/xtile/xtile_config.pb.h"
@@ -233,6 +234,9 @@ absl::Status BlockLevelEmitterBackend::ApplyConfig(
 }
 
 bool BlockLevelEmitterBackend::IsSupported(const HloInstruction& instr) {
+  if (!IsTritonEnabledInBuild()) {
+    return false;
+  }
   if (instr.opcode() != HloOpcode::kFusion) {
     return false;
   }
@@ -268,6 +272,8 @@ bool BlockLevelEmitterBackend::IsSupported(const HloInstruction& instr) {
       .IsAllowed();
 }
 
-std::string BlockLevelEmitterBackend::version() const { return TRITON_VERSION; }
+std::string BlockLevelEmitterBackend::version() const {
+  return std::string(GetTritonVersion());
+}
 
 }  // namespace xla::gpu

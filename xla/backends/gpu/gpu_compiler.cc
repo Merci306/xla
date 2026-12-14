@@ -77,6 +77,7 @@ limitations under the License.
 #include "xla/backends/gpu/codegen/gpu_kernel_spec.pb.h"
 #include "xla/backends/gpu/codegen/kernel_compiler.h"
 #include "xla/backends/gpu/codegen/triton/support.h"
+#include "xla/backends/gpu/codegen/triton/triton_build_config.h"
 #include "xla/backends/gpu/core/autotuner/autotuner_cache.h"
 #include "xla/backends/gpu/core/metrics.h"
 #include "xla/backends/gpu/executable/dense_data_intermediate.h"
@@ -365,6 +366,9 @@ namespace gpu {
 namespace {
 
 bool IsTritonEnabled(const se::GpuComputeCapability& gpu_version) {
+  if (!IsTritonEnabledInBuild()) {
+    return false;
+  }
   const auto* cuda_cc = gpu_version.cuda_compute_capability();
   const auto* rocm_cc = gpu_version.rocm_compute_capability();
   return (cuda_cc != nullptr &&
