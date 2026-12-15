@@ -16,6 +16,7 @@ limitations under the License.
 #include "xla/debug_options_flags.h"
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <fstream>
@@ -47,15 +48,18 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "absl/time/time.h"
 #include "google/protobuf/descriptor.h"
+#include "google/protobuf/map.h"
 #include "google/protobuf/text_format.h"
 #include "xla/backends/core/autotuner/backends.pb.h"
 #include "xla/debug_options_parsers.h"
+#include "xla/hlo/analysis/tiling/anchor_tiling_options.h"
 #include "xla/hlo/pass/hlo_pass_filter.h"
 #include "xla/parse_flags_from_env.h"
 #include "xla/service/collective_utils.h"
 #include "xla/stream_executor/cuda/ptx_compiler_support.h"
 #include "xla/tsl/platform/logging.h"  // IWYU pragma: keep
 #include "xla/tsl/util/command_line_flags.h"
+#include "xla/tsl/util/sorted_range.h"
 #include "xla/xla.pb.h"
 #include "xla/xla_data.pb.h"
 
@@ -1425,6 +1429,54 @@ void MakeDebugOptionsFlags(std::vector<tsl::Flag>* flag_list,
             debug_options
                 ->mutable_xla_gpu_experimental_cost_model_gemm_tiling_options();
         parse_comma_separated_values(options_map, comma_separated_values);
+        return true;
+      };
+
+  // Custom "sub-parser" lambda for xla_experimental_anchor_tiling_options.
+  auto setter_for_xla_experimental_anchor_tiling_options =
+      [debug_options](absl::string_view comma_separated_values) {
+        if (comma_separated_values.empty()) {
+          return true;
+        }
+        auto validate =
+            [](const google::protobuf::Map<std::string, std::string>& opts) {
+              if (absl::Status status = ValidateAnchorTilingOptions(opts);
+                  !status.ok()) {
+                LOG(ERROR) << "Invalid value for "
+                              "--xla_experimental_anchor_tiling_options: "
+                           << status.message();
+                return false;
+              }
+              return true;
+            };
+        google::protobuf::Map<std::string, std::string> parsed_options;
+        for (absl::string_view part :
+             absl::StrSplit(comma_separated_values, ',')) {
+          std::size_t eq_pos = part.find('=');
+          absl::string_view key =
+              eq_pos == absl::string_view::npos ? part : part.substr(0, eq_pos);
+          absl::string_view value = eq_pos == absl::string_view::npos
+                                        ? absl::string_view("true")
+                                        : part.substr(eq_pos + 1);
+          auto [it, inserted] =
+              parsed_options.try_emplace(std::string(key), std::string(value));
+          if (!inserted) {
+            // Validate before overwriting so an earlier invalid value for a
+            // duplicate key is not silently masked.
+            if (!validate(parsed_options)) {
+              return false;
+            }
+            it->second = std::string(value);
+          }
+        }
+        if (!validate(parsed_options)) {
+          return false;
+        }
+        google::protobuf::Map<std::string, std::string>* options_map =
+            debug_options->mutable_xla_experimental_anchor_tiling_options();
+        for (const auto& [key, value] : tsl::SortedRange(parsed_options)) {
+          (*options_map)[key] = value;
+        }
         return true;
       };
 
@@ -4401,6 +4453,11 @@ void MakeDebugOptionsFlags(std::vector<tsl::Flag>* flag_list,
         "Experimental options for adjusting cost-model guided GEMM tiling "
         "selection; comma-separated list of 'key=val' strings (=val may be "
         "omitted); no whitespace around commas."));
+    flag_list->push_back(tsl::Flag(
+        "xla_experimental_anchor_tiling_options",
+        setter_for_xla_experimental_anchor_tiling_options, "",
+        "Experimental anchor tiling options as a comma-separated list "
+        "'key1,key2=val' (see anchor_tiling_options.h)."));
     flag_list->push_back(tsl::Flag(
         "xla_gpu_experimental_cost_model_gemm_tiling_default",
         bool_setter_for(

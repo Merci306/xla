@@ -25,8 +25,10 @@ limitations under the License.
 #include <vector>
 
 #include "absl/container/flat_hash_set.h"
+#include "absl/status/status_matchers.h"
 #include "google/protobuf/descriptor.h"
 #include "tsl/platform/protobuf.h"
+#include "xla/hlo/analysis/tiling/anchor_tiling_options.h"
 #include "xla/parse_flags_from_env.h"
 #include "xla/tsl/platform/env.h"
 #include "xla/tsl/util/command_line_flags.h"
@@ -38,6 +40,10 @@ using ::testing::IsEmpty;
 
 namespace xla {
 namespace {
+
+using ::absl_testing::IsOkAndHolds;
+using ::testing::Pair;
+using ::testing::UnorderedElementsAre;
 
 TEST(DebugOptions, GetDebugOptionsFromProtoAndFlags_WithEmptyProto) {
   int* pargc;
@@ -841,6 +847,54 @@ TEST(DebugOptions, ApplyLoadTimeDebugOptionsOverrides) {
             defaults.xla_gpu_executable_warn_stuck_timeout_seconds());
   EXPECT_EQ(target.xla_gpu_executable_terminate_timeout_seconds(),
             defaults.xla_gpu_executable_terminate_timeout_seconds());
+}
+
+std::pair<bool, DebugOptions> ParseExperimentalAnchorTilingOptionsFlag(
+    const std::string& value) {
+  DebugOptions opts = DefaultDebugOptionsIgnoringFlags();
+  std::vector<tsl::Flag> flags;
+  MakeDebugOptionsFlags(&flags, &opts);
+  std::vector<std::string> args = {"--xla_experimental_anchor_tiling_options=" +
+                                   value};
+  bool ok = tsl::Flags::Parse(args, flags);
+  return {ok, std::move(opts)};
+}
+
+TEST(DebugOptions, ExperimentalAnchorTilingOptionsValidFlags) {
+  {
+    auto [ok, opts] = ParseExperimentalAnchorTilingOptionsFlag("");
+    EXPECT_TRUE(ok);
+    EXPECT_THAT(opts.xla_experimental_anchor_tiling_options(), IsEmpty());
+    EXPECT_THAT(ParseAnchorTilingOptions(opts),
+                IsOkAndHolds(AnchorTilingOptions{.all = false}));
+  }
+  {
+    auto [ok, opts] = ParseExperimentalAnchorTilingOptionsFlag("all");
+    EXPECT_TRUE(ok);
+    EXPECT_THAT(opts.xla_experimental_anchor_tiling_options(),
+                UnorderedElementsAre(Pair("all", "true")));
+    EXPECT_THAT(ParseAnchorTilingOptions(opts),
+                IsOkAndHolds(AnchorTilingOptions{.all = true}));
+  }
+  {
+    auto [ok, opts] =
+        ParseExperimentalAnchorTilingOptionsFlag("all=true,all=false");
+    EXPECT_TRUE(ok);
+    EXPECT_THAT(opts.xla_experimental_anchor_tiling_options(),
+                UnorderedElementsAre(Pair("all", "false")));
+    EXPECT_THAT(ParseAnchorTilingOptions(opts),
+                IsOkAndHolds(AnchorTilingOptions{.all = false}));
+  }
+}
+
+TEST(DebugOptions, ExperimentalAnchorTilingOptionsInvalidFlags) {
+  for (const std::string& value :
+       {"unknown=true", "all=invalid", "all=invalid,all=true"}) {
+    auto [ok, opts] = ParseExperimentalAnchorTilingOptionsFlag(value);
+    EXPECT_FALSE(ok) << value;
+    EXPECT_THAT(opts.xla_experimental_anchor_tiling_options(), IsEmpty())
+        << value;
+  }
 }
 }  // namespace
 }  // namespace xla
