@@ -678,6 +678,86 @@ TEST_F(ParallelTaskAssignmentTest, VectorizedExp2UsesFewerTasksThanScalarLog2) {
   }
 }
 
+TEST_F(ParallelTaskAssignmentTest, VectorizedPowerScalesWithIntrinsicWidth) {
+  auto pow_tasks =
+      [&](absl::string_view dtype, int64_t size,
+          const cpu::TargetMachineFeatures* features, int32_t prefer_bits = 256,
+          int64_t max_parallelism = 32) -> absl::StatusOr<int64_t> {
+    std::string hlo = absl::Substitute(R"hlo(
+      HloModule m
+      fused_pow {
+        x = $0[$1] parameter(0)
+        y = $0[$1] parameter(1)
+        ROOT out = $0[$1] power(x, y)
+      }
+      ENTRY main {
+        x = $0[$1] parameter(0)
+        y = $0[$1] parameter(1)
+        ROOT out = $0[$1] fusion(x, y), kind=kLoop, calls=fused_pow
+      }
+    )hlo",
+                                       dtype, size);
+    ABSL_ASSIGN_OR_RETURN(std::unique_ptr<HloModule> module,
+                          ParseAndReturnVerifiedModule(hlo));
+    module->mutable_config()
+        .mutable_debug_options()
+        .set_xla_cpu_prefer_vector_width(prefer_bits);
+    ABSL_ASSIGN_OR_RETURN(
+        bool changed,
+        RunParallelTaskAssigner(module.get(), max_parallelism, features));
+    if (!changed) {
+      return 1;
+    }
+    return GetAssignedPartitions(
+        module->entry_computation()->root_instruction());
+  };
+
+  cpu::TargetMachineFeatures scalar_features(/*target_machine=*/nullptr);
+  std::unique_ptr<cpu::TargetMachineFeatures> neon_features =
+      CreateTargetMachineFeatures("aarch64-unknown-linux-gnu", "neoverse-v2",
+                                  "");
+  std::unique_ptr<cpu::TargetMachineFeatures> spr_features =
+      CreateTargetMachineFeatures("x86_64-unknown-linux-gnu", "sapphirerapids",
+                                  "");
+
+  struct Case {
+    absl::string_view dtype;
+    int64_t scalar_vs_avx2_size;
+    int64_t width_scale_size;
+  };
+  for (const Case& tc :
+       {Case{"f32", 65536, 131072}, Case{"f64", 2048, 98304}}) {
+    ASSERT_OK_AND_ASSIGN(
+        int64_t scalar_tasks,
+        pow_tasks(tc.dtype, tc.scalar_vs_avx2_size, &scalar_features));
+    ASSERT_OK_AND_ASSIGN(int64_t avx2_cmp_tasks,
+                         pow_tasks(tc.dtype, tc.scalar_vs_avx2_size,
+                                   target_machine_features_.get()));
+    ASSERT_OK_AND_ASSIGN(int64_t neon_tasks,
+                         pow_tasks(tc.dtype, tc.width_scale_size,
+                                   neon_features.get(), /*prefer_bits=*/256,
+                                   /*max_parallelism=*/64));
+    ASSERT_OK_AND_ASSIGN(int64_t avx2_tasks,
+                         pow_tasks(tc.dtype, tc.width_scale_size,
+                                   spr_features.get(), /*prefer_bits=*/256,
+                                   /*max_parallelism=*/64));
+    ASSERT_OK_AND_ASSIGN(int64_t avx512_tasks,
+                         pow_tasks(tc.dtype, tc.width_scale_size,
+                                   spr_features.get(), /*prefer_bits=*/512,
+                                   /*max_parallelism=*/64));
+    if (codegen::AreCppGenIntrinsicsAvailable()) {
+      EXPECT_LT(avx2_cmp_tasks, scalar_tasks) << tc.dtype;
+      EXPECT_GT(neon_tasks, avx2_tasks) << tc.dtype;
+      EXPECT_GT(avx2_tasks, avx512_tasks) << tc.dtype;
+      EXPECT_GT(avx512_tasks, 1) << tc.dtype;
+    } else {
+      EXPECT_EQ(avx2_cmp_tasks, scalar_tasks) << tc.dtype;
+      EXPECT_EQ(neon_tasks, avx2_tasks) << tc.dtype;
+      EXPECT_EQ(avx2_tasks, avx512_tasks) << tc.dtype;
+    }
+  }
+}
+
 TEST_F(ParallelTaskAssignmentTest, LargeVectorizedF32ExpParallelized) {
   constexpr absl::string_view large_f32_exp_hlo = R"hlo(
     HloModule large_f32_exp
