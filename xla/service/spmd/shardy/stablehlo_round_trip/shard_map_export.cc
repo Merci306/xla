@@ -152,6 +152,23 @@ TensorShardingAttr getFirstSharding(ManualComputationOp op) {
   return *inOutShardings.begin();
 }
 
+// Builds a closed `TensorSharding` for `type`, unwrapping a size-1 tuple to
+// match Shardy's sharding verifier.
+TensorShardingAttr getFullyClosedSharding(MLIRContext* context, mlir::Type type,
+                                          Attribute meshOrRef) {
+  if (auto tupleType = mlir::dyn_cast_or_null<mlir::TupleType>(type);
+      tupleType && tupleType.size() == 1) {
+    type = tupleType.getType(0);
+  }
+  int64_t rank = 0;
+  if (auto tensorType = mlir::dyn_cast_or_null<mlir::ShapedType>(type);
+      tensorType && tensorType.hasRank()) {
+    rank = tensorType.getRank();
+  }
+  return TensorShardingAttr::getFullyReplicated(context, rank, meshOrRef,
+                                                /*isClosed=*/true);
+}
+
 // Builds a closed `TensorSharding` for each type in `types` locally to avoid
 // depending on Shardy's Attribute overload which might not be rolled yet.
 SmallVector<TensorShardingAttr> getFullyClosedShardings(MLIRContext* context,
@@ -160,47 +177,72 @@ SmallVector<TensorShardingAttr> getFullyClosedShardings(MLIRContext* context,
   SmallVector<TensorShardingAttr> shardings;
   shardings.reserve(types.size());
   for (mlir::Type type : types) {
-    int64_t rank = 0;
-    if (auto tensorType = mlir::dyn_cast<mlir::ShapedType>(type)) {
-      if (tensorType.hasRank()) {
-        rank = tensorType.getRank();
-      }
-    }
-    shardings.push_back(TensorShardingAttr::getFullyReplicated(
-        context, rank, meshOrRef, /*isClosed=*/true));
+    shardings.push_back(getFullyClosedSharding(context, type, meshOrRef));
   }
   return shardings;
 }
 
+TensorShardingAttr getOrReplaceOtherMeshSharding(
+    TensorShardingAttr sharding, mlir::Type type, Attribute meshOrRef,
+    MeshAttr mesh, const mlir::SymbolTable& symbolTable, MLIRContext* context) {
+  // TODO(b/415378067). Polish how we handle shardings with different meshes.
+  if (sharding) {
+    if (sharding.getMeshOrRef() == meshOrRef) {
+      return sharding;
+    }
+    MeshAttr otherMesh = sharding.getMesh(symbolTable);
+    CHECK(otherMesh);
+    if (otherMesh == mesh) {
+      return sharding;
+    }
+    CHECK_EQ(otherMesh.getTotalSize(), 1);
+  }
+  return getFullyClosedSharding(context, type, meshOrRef);
+}
+
 void setFullyClosedShardingsIfMissing(Operation* op, Attribute meshOrRef) {
   MLIRContext* context = op->getContext();
-  if (!op->hasAttrOfType<TensorShardingPerValueAttr>(kShardingAttr)) {
+  if (sdy::getShardings(op).empty()) {
     SmallVector<TensorShardingAttr> shardings =
         getFullyClosedShardings(context, op->getResultTypes(), meshOrRef);
-    if (shardings.empty() && !op->hasTrait<mlir::OpTrait::IsTerminator>()) {
-      shardings = {TensorShardingAttr::getFullyReplicated(
-          context, /*rank=*/0, meshOrRef, /*isClosed=*/true)};
+    if (shardings.empty()) {
+      if (op->hasTrait<mlir::OpTrait::IsTerminator>()) {
+        if (op->hasAttr(kShardingAttr)) {
+          op->removeAttr(kShardingAttr);
+        }
+        return;
+      }
+      shardings = {getFullyClosedSharding(context, mlir::Type(), meshOrRef)};
     }
     sdy::setShardings(op, shardings);
   }
 }
 
 void setOpManualAxes(Operation* op, ManualAxesAttr manualAxes,
-                     Attribute meshOrRef) {
-  // TODO(b/415378067). Polish how we handle shardings with different meshes.
-  bool hasOtherMesh = false;
-  for (TensorShardingAttr opSharding : sdy::getShardings(op)) {
-    if (opSharding.getMeshOrRef() != meshOrRef) {
-      hasOtherMesh = true;
-      MeshAttr otherMesh = opSharding.getMesh(op);
-      CHECK(otherMesh.getAxes().empty() || otherMesh.isSingleDevice());
+                     Attribute meshOrRef, MeshAttr mesh,
+                     const mlir::SymbolTable& symbolTable) {
+  if (ArrayRef<TensorShardingAttr> shardings = sdy::getShardings(op);
+      !shardings.empty()) {
+    SmallVector<TensorShardingAttr> newShardings;
+    for (auto [index, opSharding] : llvm::enumerate(shardings)) {
+      mlir::Type type = op->getNumResults() == 0
+                            ? mlir::Type()
+                            : op->getResult(index).getType();
+      TensorShardingAttr updated = getOrReplaceOtherMeshSharding(
+          opSharding, type, meshOrRef, mesh, symbolTable, op->getContext());
+      if (updated != opSharding) {
+        if (newShardings.empty()) {
+          newShardings.assign(shardings.begin(), shardings.end());
+        }
+        newShardings[index] = updated;
+      }
     }
+    if (!newShardings.empty()) {
+      sdy::setShardings(op, newShardings);
+    }
+  } else {
+    setFullyClosedShardingsIfMissing(op, meshOrRef);
   }
-  if (hasOtherMesh) {
-    op->removeAttr(kShardingAttr);
-  }
-
-  setFullyClosedShardingsIfMissing(op, meshOrRef);
   op->setAttr(kManualAxes, manualAxes);
 }
 
@@ -210,12 +252,12 @@ void setManualAxesForOpsInBody(
 
 void setFuncManualAxesRecursively(
     FuncOp funcOp, ManualAxesAttr manualAxes, Attribute meshOrRef,
-    const mlir::SymbolTable& symbolTable,
+    MeshAttr mesh, const mlir::SymbolTable& symbolTable,
     ManualComputationToParentManualAxes& parentManualCompAxes);
 
 mlir::WalkResult setManualAxes(
     Operation* op, ManualAxesAttr manualAxes, Attribute meshOrRef,
-    const mlir::SymbolTable& symbolTable,
+    MeshAttr mesh, const mlir::SymbolTable& symbolTable,
     ManualComputationToParentManualAxes& parentManualCompAxes) {
   if (auto manualCompOp = mlir::dyn_cast<ManualComputationOp>(op)) {
     // Record parent manual axes for this manualCompOp and process its body.
@@ -225,30 +267,31 @@ mlir::WalkResult setManualAxes(
     return mlir::WalkResult::skip();
   }
   if (!mlir::isa<FuncOp, mlir::func::ReturnOp>(op)) {
-    setOpManualAxes(op, manualAxes, meshOrRef);
+    setOpManualAxes(op, manualAxes, meshOrRef, mesh, symbolTable);
   }
   if (CallOp callOp = mlir::dyn_cast<CallOp>(op)) {
     FuncOp funcOp = symbolTable.lookup<FuncOp>(callOp.getCallee());
     CHECK(funcOp) << "Failed to lookup function: " << callOp.getCallee().str();
-    setFuncManualAxesRecursively(funcOp, manualAxes, meshOrRef, symbolTable,
-                                 parentManualCompAxes);
+    setFuncManualAxesRecursively(funcOp, manualAxes, meshOrRef, mesh,
+                                 symbolTable, parentManualCompAxes);
   }
   return mlir::WalkResult::advance();
 }
 
 void setFuncManualAxesRecursively(
     FuncOp funcOp, ManualAxesAttr manualAxes, Attribute meshOrRef,
-    const mlir::SymbolTable& symbolTable,
+    MeshAttr mesh, const mlir::SymbolTable& symbolTable,
     ManualComputationToParentManualAxes& parentManualCompAxes) {
   auto setDefaultShardingAndManualAxes = [&](ArrayRef<mlir::Type> types) {
     return [&, types](mlir::NamedAttrList& attrs, int64_t index) {
       bool changed = false;
-      if (!attrs.get(kShardingAttr)) {
-        attrs.set(kShardingAttr,
-                  TensorShardingAttr::getFullyReplicated(
-                      funcOp->getContext(),
-                      mlir::sdy::getTensorRank(types[index]), meshOrRef,
-                      /*isClosed=*/true));
+      auto sharding =
+          mlir::dyn_cast_or_null<TensorShardingAttr>(attrs.get(kShardingAttr));
+      TensorShardingAttr updated =
+          getOrReplaceOtherMeshSharding(sharding, types[index], meshOrRef, mesh,
+                                        symbolTable, funcOp->getContext());
+      if (updated != sharding) {
+        attrs.set(kShardingAttr, updated);
         changed = true;
       }
       if (attrs.get(kManualAxes) != manualAxes) {
@@ -265,7 +308,7 @@ void setFuncManualAxesRecursively(
 
   // Walk in preorder of blocks in order to stop walks on manual computations.
   funcOp->walk<mlir::WalkOrder::PreOrder>([&](Operation* op) {
-    return setManualAxes(op, manualAxes, meshOrRef, symbolTable,
+    return setManualAxes(op, manualAxes, meshOrRef, mesh, symbolTable,
                          parentManualCompAxes);
   });
 }
@@ -298,8 +341,8 @@ void setManualAxesForOpsInBody(
   // Set the manual axes of all operations in the body.
   op.getBody().front().walk<mlir::WalkOrder::PreOrder>(
       [&](Operation* opInBody) {
-        return setManualAxes(opInBody, manualAxesAttr, meshOrRef, symbolTable,
-                             parentManualCompAxes);
+        return setManualAxes(opInBody, manualAxesAttr, meshOrRef, mesh,
+                             symbolTable, parentManualCompAxes);
       });
 }
 
