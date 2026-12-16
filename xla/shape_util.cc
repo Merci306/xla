@@ -597,7 +597,7 @@ Shape ShapeUtil::PrependMajorDimension(int64_t bound, Shape shape) {
 /* static */ Shape ShapeUtil::InsertDimensionAtIndex(Shape shape,
                                                      int64_t dim_idx,
                                                      int64_t bound) {
-  return InsertDimensionsAtIndex(shape, dim_idx, {bound});
+  return InsertDimensionsAtIndex(std::move(shape), dim_idx, {bound});
 }
 
 /* static */ [[nodiscard]] Shape ShapeUtil::InsertDimensionsAtIndex(
@@ -606,14 +606,23 @@ Shape ShapeUtil::PrependMajorDimension(int64_t bound, Shape shape) {
   CHECK_GE(dim_idx, 0);
   CHECK_LE(dim_idx, shape.dimensions().size());
 
-  const auto& dims = shape.dimensions();
-  std::vector<int64_t> new_dims(dims.begin(), dims.begin() + dim_idx);
-  new_dims.insert(new_dims.end(), bounds.begin(), bounds.end());
-  new_dims.insert(new_dims.end(), dims.begin() + dim_idx, dims.end());
-  Shape new_shape(shape.element_type(), new_dims);
+  Shape new_shape = shape;
+  new_shape.clear_dimensions();
+  for (int64_t i = 0; i < dim_idx; ++i) {
+    new_shape.add_dimensions(shape.dimensions(i),
+                             shape.is_dynamic_dimension(i));
+  }
+  for (int64_t bound : bounds) {
+    new_shape.add_dimensions(bound);
+  }
+  for (int64_t i = dim_idx; i < shape.dimensions().size(); ++i) {
+    new_shape.add_dimensions(shape.dimensions(i),
+                             shape.is_dynamic_dimension(i));
+  }
 
-  if (shape.has_layout()) {
-    auto* layout = new_shape.mutable_layout();
+  if (LayoutUtil::HasMinorToMajorSetInLayout(shape)) {
+    Layout* layout = new_shape.mutable_layout();
+    layout->clear_minor_to_major();
     const int64_t num_new_dims = bounds.size();
 
     // When dim_idx is at the end, the new dimensions are made the most minor,
@@ -637,7 +646,7 @@ Shape ShapeUtil::PrependMajorDimension(int64_t bound, Shape shape) {
     }
   }
 
-  DCHECK_OK(ValidateShape(new_shape));
+  DCHECK_OK(ValidateShapeWithOptionalLayout(new_shape));
   return new_shape;
 }
 
