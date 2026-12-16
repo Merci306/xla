@@ -53,12 +53,69 @@ class CpuSpmdCompileTest : public HloTestBase {
     std::vector<Literal> outputs;
   };
 
+  struct TwoBranchConditionalResult {
+    std::unique_ptr<HloModule> optimized_module;
+    std::vector<Literal> true_outputs;
+    std::vector<Literal> false_outputs;
+  };
+
   HloModuleConfig GetShardySpmdConfig(int64_t num_partitions) const {
     HloModuleConfig config =
         GetModuleConfigForTest(/*replica_count=*/1, num_partitions);
     config.set_use_spmd_partitioning(true);
     config.set_use_shardy_partitioner(true);
     return config;
+  }
+
+  HloModuleConfig GetGspmdConfig(int64_t num_partitions) const {
+    HloModuleConfig config =
+        GetModuleConfigForTest(/*replica_count=*/1, num_partitions);
+    config.set_use_spmd_partitioning(true);
+    config.set_use_shardy_partitioner(false);
+    return config;
+  }
+
+  // Compiles `hlo` once with `config` and executes it on 2 partitions for both
+  // `true` and `false` predicates with sharded inputs {1, 2} and {3, 4}.
+  absl::StatusOr<TwoBranchConditionalResult> RunTwoBranchConditional(
+      absl::string_view hlo, const HloModuleConfig& config) {
+    absl::StatusOr<
+        std::pair<const HloModule*, std::unique_ptr<OpaqueExecutable>>>
+        module_and_executable = GetOptimizedModuleForExecutable(hlo, config);
+    if (!module_and_executable.ok()) {
+      return module_and_executable.status();
+    }
+    const auto& [optimized_module, executable] = *module_and_executable;
+    Literal shard0 = LiteralUtil::CreateR1<float>({1.0f, 2.0f});
+    Literal shard1 = LiteralUtil::CreateR1<float>({3.0f, 4.0f});
+    auto execute_for_pred =
+        [&](bool pred_value) -> absl::StatusOr<std::vector<Literal>> {
+      Literal pred = LiteralUtil::CreateR0<bool>(pred_value);
+      std::vector<std::vector<const Literal*>> args = {{&pred, &shard0},
+                                                       {&pred, &shard1}};
+      return ExecuteReplicated(
+          /*executable_provider=*/[&](int64_t) { return executable.get(); },
+          /*argument_count_provider=*/[](int64_t) { return 2; },
+          /*argument_provider=*/
+          [&](int64_t replica_idx, int64_t arg_idx) {
+            return args[replica_idx][arg_idx];
+          },
+          /*num_devices=*/2, /*run_hlo_passes=*/true);
+    };
+    absl::StatusOr<std::vector<Literal>> true_outputs = execute_for_pred(true);
+    if (!true_outputs.ok()) {
+      return true_outputs.status();
+    }
+    absl::StatusOr<std::vector<Literal>> false_outputs =
+        execute_for_pred(false);
+    if (!false_outputs.ok()) {
+      return false_outputs.status();
+    }
+    return TwoBranchConditionalResult{
+        .optimized_module = optimized_module->Clone(),
+        .true_outputs = *std::move(true_outputs),
+        .false_outputs = *std::move(false_outputs),
+    };
   }
 
   absl::StatusOr<MultiCallSiteResult> RunMultiCallSiteAndManualComputation(
@@ -284,52 +341,162 @@ false_branch {
 ENTRY main {
   %cond_pred = pred[] parameter(0), sharding={mesh['x'=2], replicated}
   %x = f32[4] parameter(1), sharding={mesh['x'=2], [{'x'}]}
-  %cond = f32[4] conditional(%cond_pred, %x, %x),
-    true_computation=true_branch, false_computation=false_branch
-  ROOT %out = f32[4] copy(%cond), sharding={mesh['x'=2], [{}]}
+  ROOT %cond = f32[4] conditional(%cond_pred, %x, %x),
+    true_computation=true_branch, false_computation=false_branch,
+    sharding={mesh['x'=2], [{}]}
 }
 )hlo";
 
-  Literal shard0 = LiteralUtil::CreateR1<float>({1.0f, 2.0f});
-  Literal shard1 = LiteralUtil::CreateR1<float>({3.0f, 4.0f});
+  ASSERT_OK_AND_ASSIGN(TwoBranchConditionalResult result,
+                       RunTwoBranchConditional(kHlo, GetShardySpmdConfig(2)));
 
-  {
-    Literal pred_true = LiteralUtil::CreateR0<bool>(true);
-    ASSERT_OK_AND_ASSIGN(
-        std::unique_ptr<HloModule> module,
-        ParseAndReturnVerifiedModule(kHlo, GetShardySpmdConfig(2)));
-    ASSERT_OK_AND_ASSIGN(
-        std::vector<Literal> results,
-        ExecuteReplicated(std::move(module),
-                          {{&pred_true, &shard0}, {&pred_true, &shard1}},
-                          /*num_devices=*/2, /*run_hlo_passes=*/true));
-    ASSERT_EQ(results.size(), 2);
-    Literal expected =
-        LiteralUtil::CreateR1<float>({11.0f, 12.0f, 13.0f, 14.0f});
-    for (int64_t i = 0; i < 2; ++i) {
-      SCOPED_TRACE(i);
-      EXPECT_TRUE(
-          LiteralTestUtil::Near(expected, results[i], ErrorSpec{1e-5, 1e-5}));
-    }
+  ASSERT_EQ(result.true_outputs.size(), 2);
+  Literal expected_true =
+      LiteralUtil::CreateR1<float>({11.0f, 12.0f, 13.0f, 14.0f});
+  for (int64_t i = 0; i < 2; ++i) {
+    SCOPED_TRACE(i);
+    EXPECT_TRUE(LiteralTestUtil::Near(expected_true, result.true_outputs[i],
+                                      ErrorSpec{1e-5, 1e-5}));
   }
 
-  {
-    Literal pred_false = LiteralUtil::CreateR0<bool>(false);
-    ASSERT_OK_AND_ASSIGN(
-        std::unique_ptr<HloModule> module,
-        ParseAndReturnVerifiedModule(kHlo, GetShardySpmdConfig(2)));
-    ASSERT_OK_AND_ASSIGN(
-        std::vector<Literal> results,
-        ExecuteReplicated(std::move(module),
-                          {{&pred_false, &shard0}, {&pred_false, &shard1}},
-                          /*num_devices=*/2, /*run_hlo_passes=*/true));
-    ASSERT_EQ(results.size(), 2);
-    Literal expected = LiteralUtil::CreateR1<float>({2.0f, 4.0f, 6.0f, 8.0f});
-    for (int64_t i = 0; i < 2; ++i) {
-      SCOPED_TRACE(i);
-      EXPECT_TRUE(
-          LiteralTestUtil::Near(expected, results[i], ErrorSpec{1e-5, 1e-5}));
-    }
+  ASSERT_EQ(result.false_outputs.size(), 2);
+  Literal expected_false =
+      LiteralUtil::CreateR1<float>({2.0f, 4.0f, 6.0f, 8.0f});
+  for (int64_t i = 0; i < 2; ++i) {
+    SCOPED_TRACE(i);
+    EXPECT_TRUE(LiteralTestUtil::Near(expected_false, result.false_outputs[i],
+                                      ErrorSpec{1e-5, 1e-5}));
+  }
+}
+
+TEST_F(CpuSpmdCompileTest, GspmdNonTupleConditional) {
+  ASSERT_GE(test_runner().device_count(), 2);
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule gspmd_non_tuple_conditional
+
+true_branch {
+  %arg = f32[4] parameter(0)
+  %ten = f32[] constant(10.0)
+  %ten_bcast = f32[4] broadcast(%ten), dimensions={}
+  ROOT %added = f32[4] add(%arg, %ten_bcast)
+}
+
+false_branch {
+  %arg = f32[4] parameter(0)
+  %two = f32[] constant(2.0)
+  %two_bcast = f32[4] broadcast(%two), dimensions={}
+  ROOT %mul = f32[4] multiply(%arg, %two_bcast)
+}
+
+ENTRY main {
+  %cond_pred = pred[] parameter(0), sharding={replicated}
+  %x = f32[4] parameter(1), sharding={devices=[2]<=[2]}
+  ROOT %cond = f32[4] conditional(%cond_pred, %x, %x),
+    true_computation=true_branch, false_computation=false_branch,
+    sharding={replicated}
+}
+)hlo";
+
+  ASSERT_OK_AND_ASSIGN(TwoBranchConditionalResult result,
+                       RunTwoBranchConditional(kHlo, GetGspmdConfig(2)));
+
+  // Verify the conditional honors its explicit replicated sharding rather than
+  // losing it to pre-SPMD ConditionalCanonicalizer and partitioning as f32[2].
+  const HloInstruction* conditional =
+      FindInstruction(result.optimized_module.get(), HloOpcode::kConditional);
+  ASSERT_NE(conditional, nullptr);
+  EXPECT_TRUE(ShapeUtil::Compatible(
+      conditional->shape(),
+      ShapeUtil::MakeTupleShape({ShapeUtil::MakeShape(F32, {4})})))
+      << conditional->ToString();
+
+  ASSERT_EQ(result.true_outputs.size(), 2);
+  Literal expected_true =
+      LiteralUtil::CreateR1<float>({11.0f, 12.0f, 13.0f, 14.0f});
+  for (int64_t i = 0; i < 2; ++i) {
+    SCOPED_TRACE(i);
+    EXPECT_TRUE(LiteralTestUtil::Near(expected_true, result.true_outputs[i],
+                                      ErrorSpec{1e-5, 1e-5}));
+  }
+
+  ASSERT_EQ(result.false_outputs.size(), 2);
+  Literal expected_false =
+      LiteralUtil::CreateR1<float>({2.0f, 4.0f, 6.0f, 8.0f});
+  for (int64_t i = 0; i < 2; ++i) {
+    SCOPED_TRACE(i);
+    EXPECT_TRUE(LiteralTestUtil::Near(expected_false, result.false_outputs[i],
+                                      ErrorSpec{1e-5, 1e-5}));
+  }
+}
+
+TEST_F(CpuSpmdCompileTest, GspmdConditionalInsideMap) {
+  ASSERT_GE(test_runner().device_count(), 2);
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule gspmd_conditional_inside_map
+
+true_branch {
+  %arg = f32[] parameter(0)
+  %ten = f32[] constant(10.0)
+  ROOT %added = f32[] add(%arg, %ten)
+}
+
+false_branch {
+  %arg = f32[] parameter(0)
+  %two = f32[] constant(2.0)
+  ROOT %mul = f32[] multiply(%arg, %two)
+}
+
+mapped {
+  %a = f32[] parameter(0)
+  %b = f32[] parameter(1)
+  %lt = pred[] compare(%a, %b), direction=LT
+  %idx = s32[] convert(%lt)
+  ROOT %cond = f32[] conditional(%idx, %a, %a),
+    branch_computations={false_branch, true_branch}
+}
+
+ENTRY main {
+  %p0 = f32[4] parameter(0), sharding={devices=[2]<=[2]}
+  %p1 = f32[4] parameter(1), sharding={devices=[2]<=[2]}
+  ROOT %mapped = f32[4] map(%p0, %p1), dimensions={0}, to_apply=mapped,
+    sharding={replicated}
+}
+)hlo";
+
+  absl::StatusOr<std::pair<const HloModule*, std::unique_ptr<OpaqueExecutable>>>
+      module_and_executable =
+          GetOptimizedModuleForExecutable(kHlo, GetGspmdConfig(2));
+  ASSERT_OK(module_and_executable);
+  const auto& [optimized_module, executable] = *module_and_executable;
+  // ConditionalToSelect must lower the S32-indexed non-tuple conditional inside
+  // `map` before MapInliner (previously blocked by pre-SPMD
+  // ConditionalCanonicalizer wrapping it in a 1-tuple; ConditionalSimplifier
+  // only folds PRED conditionals and cannot mask a skipped rewrite).
+  EXPECT_EQ(FindInstruction(optimized_module, HloOpcode::kConditional),
+            nullptr);
+
+  Literal a_shard0 = LiteralUtil::CreateR1<float>({1.0f, 5.0f});
+  Literal a_shard1 = LiteralUtil::CreateR1<float>({3.0f, 7.0f});
+  Literal b_shard0 = LiteralUtil::CreateR1<float>({2.0f, 4.0f});
+  Literal b_shard1 = LiteralUtil::CreateR1<float>({6.0f, 0.0f});
+  std::vector<std::vector<const Literal*>> args = {{&a_shard0, &b_shard0},
+                                                   {&a_shard1, &b_shard1}};
+  ASSERT_OK_AND_ASSIGN(
+      std::vector<Literal> results,
+      ExecuteReplicated(
+          /*executable_provider=*/[&](int64_t) { return executable.get(); },
+          /*argument_count_provider=*/[](int64_t) { return 2; },
+          /*argument_provider=*/
+          [&](int64_t replica_idx, int64_t arg_idx) {
+            return args[replica_idx][arg_idx];
+          },
+          /*num_devices=*/2, /*run_hlo_passes=*/true));
+  ASSERT_EQ(results.size(), 2);
+  Literal expected = LiteralUtil::CreateR1<float>({11.0f, 10.0f, 13.0f, 14.0f});
+  for (int64_t i = 0; i < 2; ++i) {
+    SCOPED_TRACE(i);
+    EXPECT_TRUE(
+        LiteralTestUtil::Near(expected, results[i], ErrorSpec{1e-5, 1e-5}));
   }
 }
 
