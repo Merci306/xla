@@ -68,16 +68,49 @@ TEST(CudaVersionVariantsTest, GetExtraCallbackIdCategories12030) {
         GetExtraCallbackIdCategories12030(cuda_version);
     if (CUDA_VERSION >= 12030 && cuda_version >= 12030) {
 #if CUDA_VERSION >= 12030
-      EXPECT_THAT(map,
-                  testing::UnorderedElementsAre(
-                      testing::Pair(CUPTI_DRIVER_TRACE_CBID_cuGraphAddNode,
-                                    CbidCategory::kGraphNode),
-                      testing::Pair(CUPTI_DRIVER_TRACE_CBID_cuGraphAddNode_v2,
-                                    CbidCategory::kGraphNode)))
+      EXPECT_THAT(
+          map,
+          testing::UnorderedElementsAre(
+              testing::Pair(CUPTI_DRIVER_TRACE_CBID_cuGraphAddNode,
+                            CbidCategory::kGraphNode),
+              testing::Pair(CUPTI_DRIVER_TRACE_CBID_cuGraphAddNode_v2,
+                            CbidCategory::kGraphNode),
+              testing::Pair(CUPTI_DRIVER_TRACE_CBID_cuMulticastCreate,
+                            CbidCategory::kVmm),
+              testing::Pair(CUPTI_DRIVER_TRACE_CBID_cuMulticastAddDevice,
+                            CbidCategory::kVmm),
+              testing::Pair(CUPTI_DRIVER_TRACE_CBID_cuMulticastBindMem,
+                            CbidCategory::kVmm),
+              testing::Pair(CUPTI_DRIVER_TRACE_CBID_cuMulticastUnbind,
+                            CbidCategory::kVmm),
+              testing::Pair(CUPTI_DRIVER_TRACE_CBID_cuGraphExecNodeSetParams,
+                            CbidCategory::kGraphNode),
+              testing::Pair(CUPTI_DRIVER_TRACE_CBID_cuStreamBeginCaptureToGraph,
+                            CbidCategory::kGraph),
+              testing::Pair(
+                  CUPTI_DRIVER_TRACE_CBID_cuGraphConditionalHandleCreate,
+                  CbidCategory::kGraphNode)))
           << "CUDA_VERSION: " << CUDA_VERSION;
 #endif
     } else {
       EXPECT_THAT(map, testing::IsEmpty()) << "CUDA_VERSION: " << CUDA_VERSION;
+    }
+  }
+}
+
+TEST(CudaVersionVariantsTest, GetGraphNodeUpdateCallbackIds12030) {
+  const int cuda_versions[] = {0, 12020, 12030, 13000};
+  for (int cuda_version : cuda_versions) {
+    SCOPED_TRACE(cuda_version);
+    absl::Span<const CUpti_driver_api_trace_cbid> cbids =
+        GetGraphNodeUpdateCallbackIds12030(cuda_version);
+    if (CUDA_VERSION >= 12030 && cuda_version >= 12030) {
+#if CUDA_VERSION >= 12030
+      EXPECT_THAT(cbids, testing::ElementsAre(
+                             CUPTI_DRIVER_TRACE_CBID_cuGraphExecNodeSetParams));
+#endif
+    } else {
+      EXPECT_THAT(cbids, testing::IsEmpty());
     }
   }
 }
