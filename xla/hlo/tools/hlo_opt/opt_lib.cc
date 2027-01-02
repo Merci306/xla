@@ -45,6 +45,7 @@ limitations under the License.
 #include "xla/hlo/transforms/bfloat16_propagation.h"
 #include "xla/hlo/transforms/collectives/all_gather_broadcast_reorder.h"
 #include "xla/hlo/transforms/collectives/all_gather_combiner.h"
+#include "xla/hlo/transforms/collectives/all_gather_concat_reorder.h"
 #include "xla/hlo/transforms/collectives/all_gather_cse.h"
 #include "xla/hlo/transforms/collectives/all_reduce_combiner.h"
 #include "xla/hlo/transforms/collectives/all_reduce_contiguous.h"
@@ -237,6 +238,7 @@ void OptProvider::RegisterAllHardwareIndependentPasses() {
   RegisterPass<AllGatherCombiner>(/*combine_threshold_in_bytes=*/1024,
                                   /*combine_threshold_count=*/1024,
                                   /*combine_by_dim=*/true);
+  RegisterPass<AllGatherConcatReorder>();
   RegisterPass<AllReduceCombiner>(/*combine_threshold_in_bytes=*/1024,
                                   /*combine_threshold_count=*/1024);
   RegisterPass<AllReduceContiguous>();

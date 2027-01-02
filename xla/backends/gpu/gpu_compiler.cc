@@ -222,6 +222,7 @@ limitations under the License.
 #include "xla/hlo/pass/hlo_pipeline_builder.h"
 #include "xla/hlo/transforms/call_inliner.h"
 #include "xla/hlo/transforms/collectives/all_gather_broadcast_reorder.h"
+#include "xla/hlo/transforms/collectives/all_gather_concat_reorder.h"
 #include "xla/hlo/transforms/collectives/all_gather_remove_degenerate_dims.h"
 #include "xla/hlo/transforms/collectives/all_reduce_contiguous.h"
 #include "xla/hlo/transforms/collectives/all_reduce_promotion.h"
@@ -1418,6 +1419,7 @@ absl::Status RunCollectiveOptimizationPasses(
   }
 
   collectives_pipeline.AddPass<AllGatherBroadcastReorder>();
+  collectives_pipeline.AddPass<AllGatherConcatReorder>();
   collectives_pipeline.AddPass<AllGatherRemoveDegenerateDims>();
 
   if (debug_options.xla_gpu_experimental_collective_cse_distance_threshold() >
