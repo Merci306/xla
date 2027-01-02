@@ -80,6 +80,7 @@ hipblasComputeType_t AsHipblasComputeType(blas::ComputationType type) {
     case blas::ComputationType::kTF32AsF32:
       return HIPBLAS_COMPUTE_32F_FAST_TF32;
     case blas::ComputationType::kF64:
+    case blas::ComputationType::kF64EmulatedFixedPoint:
       return HIPBLAS_COMPUTE_64F;
     case blas::ComputationType::kI32:
       return HIPBLAS_COMPUTE_32I;

@@ -19,6 +19,7 @@ limitations under the License.
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "third_party/gpus/cuda/include/cublas_v2.h"
+#include "third_party/gpus/cuda/include/cuda.h"
 #include "third_party/gpus/cuda/include/library_types.h"
 #include "tsl/platform/errors.h"
 #include "xla/stream_executor/blas.h"
@@ -33,6 +34,10 @@ const char* ToString(cublasStatus_t status);
 absl::Status ToStatus(cublasStatus_t status, const char* prefix = "cublasLt");
 cudaDataType_t AsCudaDataType(blas::DataType type);
 cublasComputeType_t AsCublasComputeType(blas::ComputationType type);
+#if CUDA_VERSION >= 12090
+cublasEmulationStrategy_t AsCublasEmulationStrategy(
+    blas::EmulationStrategy strategy);
+#endif
 cublasOperation_t AsCublasOperation(blas::Transpose trans);
 
 }  // namespace cuda

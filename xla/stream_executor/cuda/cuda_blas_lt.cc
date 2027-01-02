@@ -20,6 +20,7 @@ limitations under the License.
 #include <climits>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <optional>
 #include <tuple>
@@ -218,11 +219,12 @@ cudaDataType_t BlasLt::MatrixLayout::type() const {
     blas::ComputationType compute_type, blas::DataType scale_type,
     blas::Transpose trans_a, blas::Transpose trans_b,
     gpu::BlasLt::Epilogue epilogue, bool enable_fast_accum,
-    PointerMode pointer_mode) {
+    PointerMode pointer_mode, blas::EmulationStrategy emulation_strategy) {
   VLOG(2) << "MatmulDesc::Create: compute_type: " << (int)compute_type
           << " scale:" << (int)scale_type << " trans a/b: " << (int)trans_a
           << "," << (int)trans_b << " epilogue:" << (int)epilogue
-          << " pointer: " << (int)pointer_mode;
+          << " pointer: " << (int)pointer_mode
+          << " emulation_strategy: " << (int)emulation_strategy;
 
   cublasLtMatmulDesc_t cu_desc;
   SE_CUBLAS_RETURN_IF_ERROR(cublasLtMatmulDescCreate(
@@ -242,6 +244,20 @@ cudaDataType_t BlasLt::MatrixLayout::type() const {
   // to set on the forward pass but not the backward pass.
   ABSL_RETURN_IF_ERROR(SetAttr(cu_desc, CUBLASLT_MATMUL_DESC_FAST_ACCUM,
                                static_cast<int8_t>(enable_fast_accum)));
+#if CUDA_VERSION >= 12090
+  if (compute_type == blas::ComputationType::kF64EmulatedFixedPoint) {
+    cublasLtEmulationDesc_t emu_desc;
+    SE_CUBLAS_RETURN_IF_ERROR(cublasLtEmulationDescCreate(&emu_desc));
+    desc.emulation_desc_.reset(emu_desc);
+    int32_t strategy =
+        static_cast<int32_t>(AsCublasEmulationStrategy(emulation_strategy));
+    SE_CUBLAS_RETURN_IF_ERROR(cublasLtEmulationDescSetAttribute(
+        emu_desc, CUBLASLT_EMULATION_DESC_STRATEGY, &strategy,
+        sizeof(strategy)));
+    ABSL_RETURN_IF_ERROR(
+        SetAttr(cu_desc, CUBLASLT_MATMUL_DESC_EMULATION_DESCRIPTOR, emu_desc));
+  }
+#endif
   return std::move(desc);
 }
 
@@ -429,11 +445,39 @@ absl::StatusOr<BlasLt::MatmulAlgorithm> BlasLt::MatmulPlan::GetMatmulAlgorithm(
   }
 
   ABSL_RETURN_IF_ERROR(ToStatus(check_result.state, "cublasLtMatmulAlgoCheck"));
-  if (check_result.workspaceSize > max_workspace_size) {
-    return absl::ResourceExhaustedError(absl::StrFormat(
-        "Reconstructed cuBLASLt algorithm (id=%d) requires %zu bytes of "
-        "workspace, which exceeds max_workspace_size=%zu.",
-        cublaslt->algo_id, check_result.workspaceSize, max_workspace_size));
+  size_t workspace_size = check_result.workspaceSize;
+  if (workspace_size > max_workspace_size) {
+#if CUDA_VERSION >= 12090
+    // For fixed-point FP64 emulation, cublasLtMatmulAlgoCheck does not accept a
+    // preference with max_workspace_size and may report an unconstrained
+    // worst-case workspace even when the heuristic selects the exact same
+    // algorithm within max_workspace_size. Verify against GetAlgorithms().
+    bool matched_within_budget = false;
+    if (op_desc_.compute_type() == CUBLAS_COMPUTE_64F_EMULATED_FIXEDPOINT) {
+      absl::StatusOr<std::vector<MatmulAlgorithm>> heuristic_algos =
+          GetAlgorithms(/*max_algorithm_count=*/16, max_workspace_size);
+      if (heuristic_algos.ok()) {
+        for (const MatmulAlgorithm& candidate : *heuristic_algos) {
+          const auto* candidate_algo =
+              std::any_cast<cublasLtMatmulAlgo_t>(&candidate.opaque_algo);
+          if (candidate_algo != nullptr &&
+              std::memcmp(candidate_algo, &algo, sizeof(algo)) == 0 &&
+              candidate.workspace_size <= max_workspace_size) {
+            workspace_size = candidate.workspace_size;
+            matched_within_budget = true;
+            break;
+          }
+        }
+      }
+    }
+    if (!matched_within_budget)
+#endif
+    {
+      return absl::ResourceExhaustedError(absl::StrFormat(
+          "Reconstructed cuBLASLt algorithm (id=%d) requires %zu bytes of "
+          "workspace, which exceeds max_workspace_size=%zu.",
+          cublaslt->algo_id, check_result.workspaceSize, max_workspace_size));
+    }
   }
 
   ABSL_ASSIGN_OR_RETURN(
@@ -447,7 +491,7 @@ absl::StatusOr<BlasLt::MatmulAlgorithm> BlasLt::MatmulPlan::GetMatmulAlgorithm(
         cublaslt->numerical_impl_flags));
   }
 
-  return MatmulAlgorithm{algo, check_result.workspaceSize};
+  return MatmulAlgorithm{algo, workspace_size};
 }
 
 namespace {
@@ -505,7 +549,8 @@ absl::StatusOr<BlasLt::MatmulPlanPtr> BlasLt::GetMatmulPlan(
       auto op_desc,
       MatmulDesc::Create(*compute_type,
                          gpu::GetScaleType(output_dtype, *compute_type),
-                         trans_a, trans_b, epilogue, enable_fast_accum));
+                         trans_a, trans_b, epilogue, enable_fast_accum,
+                         PointerMode::kHost, cfg.emulation_strategy));
 
   ABSL_ASSIGN_OR_RETURN(auto a_desc, MatrixLayout::Create(lhs_layout));
   ABSL_ASSIGN_OR_RETURN(auto b_desc, MatrixLayout::Create(rhs_layout));

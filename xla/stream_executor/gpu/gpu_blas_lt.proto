@@ -51,6 +51,7 @@ message GemmConfigProto {
   xla.BlasComputationTypeProto compute_type = 13;
   int32 scale_mode = 14;
   bool has_d_scale = 15;
+  xla.BlasEmulationStrategyProto emulation_strategy = 16;
 }
 
 message GroupedGemmConfigProto {

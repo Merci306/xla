@@ -120,6 +120,19 @@ std::string ComputationTypeString(ComputationType ty) {
       return "bf16 (w/ f32 accumulation)";
     case ComputationType::kTF32AsF32:
       return "tf32 (w/ f32 accumulation)";
+    case ComputationType::kF64EmulatedFixedPoint:
+      return "f64 (emulated fixed-point)";
+  }
+}
+
+std::string EmulationStrategyString(EmulationStrategy strategy) {
+  switch (strategy) {
+    case EmulationStrategy::kDefault:
+      return "default";
+    case EmulationStrategy::kPerformant:
+      return "performant";
+    case EmulationStrategy::kEager:
+      return "eager";
   }
 }
 
@@ -195,6 +208,8 @@ xla::BlasComputationTypeProto ToProto(ComputationType ty) {
       return xla::BLAS_COMPUTATION_TYPE_BF16_AS_F32;
     case ComputationType::kTF32AsF32:
       return xla::BLAS_COMPUTATION_TYPE_TF32_AS_F32;
+    case ComputationType::kF64EmulatedFixedPoint:
+      return xla::BLAS_COMPUTATION_TYPE_F64_EMULATED_FIXEDPOINT;
   }
 }
 
@@ -214,9 +229,37 @@ std::optional<ComputationType> FromProto(xla::BlasComputationTypeProto ty) {
       return ComputationType::kBF16AsF32;
     case xla::BLAS_COMPUTATION_TYPE_TF32_AS_F32:
       return ComputationType::kTF32AsF32;
+    case xla::BLAS_COMPUTATION_TYPE_F64_EMULATED_FIXEDPOINT:
+      return ComputationType::kF64EmulatedFixedPoint;
     case xla::BLAS_COMPUTATION_TYPE_UNSET:
     default:
       return std::nullopt;
+  }
+}
+
+xla::BlasEmulationStrategyProto ToProto(EmulationStrategy strategy) {
+  switch (strategy) {
+    case EmulationStrategy::kDefault:
+      return xla::BLAS_EMULATION_STRATEGY_DEFAULT;
+    case EmulationStrategy::kPerformant:
+      return xla::BLAS_EMULATION_STRATEGY_PERFORMANT;
+    case EmulationStrategy::kEager:
+      return xla::BLAS_EMULATION_STRATEGY_EAGER;
+  }
+}
+
+absl::StatusOr<EmulationStrategy> FromProto(
+    xla::BlasEmulationStrategyProto strategy) {
+  switch (strategy) {
+    case xla::BLAS_EMULATION_STRATEGY_DEFAULT:
+      return EmulationStrategy::kDefault;
+    case xla::BLAS_EMULATION_STRATEGY_PERFORMANT:
+      return EmulationStrategy::kPerformant;
+    case xla::BLAS_EMULATION_STRATEGY_EAGER:
+      return EmulationStrategy::kEager;
+    default:
+      return absl::InvalidArgumentError(
+          absl::StrCat("Invalid BlasEmulationStrategy value: ", strategy));
   }
 }
 

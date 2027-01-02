@@ -23,11 +23,15 @@ limitations under the License.
 
 #include "absl/status/status_matchers.h"
 #include "absl/strings/string_view.h"
+#include "xla/backends/gpu/core/backend_configs.pb.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/parser/hlo_parser.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
 #include "xla/hlo/testlib/test.h"
 #include "xla/shape.h"
+#include "xla/stream_executor/blas.h"
+#include "xla/stream_executor/cuda/cuda_compute_capability.h"
+#include "xla/stream_executor/device_description.h"
 #include "xla/tsl/platform/statusor.h"
 
 namespace xla::gpu {
@@ -275,6 +279,50 @@ INSTANTIATE_TEST_SUITE_P(
 TEST(GetMatrixLayoutTest, BatchInMostMinorPhysicalDimension) {
   Shape shape = ParseShape("f32[3,4,5]{0,2,1}").value();
   EXPECT_FALSE(MatrixLayout::For(shape).ok());
+}
+
+using GemmConfigForTest = HloHardwareIndependentTestBase;
+
+TEST_F(GemmConfigForTest, Fp64EmulationSetsComputeTypeAndStrategy) {
+  const char* hlo_text = R"(
+HloModule Fp64EmulationGemm
+
+ENTRY main {
+  p0 = f64[128,128]{1,0} parameter(0)
+  p1 = f64[128,128]{1,0} parameter(1)
+  gemm = (f64[128,128]{1,0}, s8[83886080]{0}) custom-call(p0, p1),
+    custom_call_target="__cublas$lt$matmul",
+    backend_config={
+      "gemm_backend_config":{
+        "alpha_real":1,
+        "alpha_imag":0,
+        "beta":0,
+        "dot_dimension_numbers":{
+          "lhs_contracting_dimensions":["1"],
+          "rhs_contracting_dimensions":["0"],
+          "lhs_batch_dimensions":[],
+          "rhs_batch_dimensions":[]
+        },
+        "precision_config":{
+          "operand_precision":["DEFAULT","DEFAULT"],
+          "algorithm":"ALG_UNSET"
+        },
+        "epilogue":"DEFAULT",
+        "fp64_emulation_strategy":"BLAS_EMULATION_STRATEGY_EAGER"
+      }
+    }
+  ROOT out = f64[128,128]{1,0} get-tuple-element(gemm), index=0
+})";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(hlo_text));
+  const HloInstruction* gemm =
+      module->entry_computation()->root_instruction()->operand(0);
+  ASSERT_OK_AND_ASSIGN(
+      GemmConfig cfg,
+      GemmConfig::For(gemm, se::GpuComputeCapability(
+                                se::CudaComputeCapability::Ampere())));
+  EXPECT_EQ(cfg.compute_type, se::blas::ComputationType::kF64EmulatedFixedPoint);
+  EXPECT_EQ(cfg.emulation_strategy, se::blas::EmulationStrategy::kEager);
 }
 
 }  // namespace

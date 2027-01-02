@@ -16,6 +16,8 @@ limitations under the License.
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <cmath>
+#include <complex>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -24,6 +26,7 @@ limitations under the License.
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
+#include "third_party/gpus/cuda/include/cuda.h"
 #include "xla/primitive_util.h"
 #include "xla/stream_executor/blas.h"
 #include "xla/stream_executor/cuda/cublas_lt_matmul_algorithm.h"
@@ -252,6 +255,129 @@ TEST_F(CudaBlasLtTest, AlgorithmProtoRoundTripAndValidation) {
       .numerical_impl_flags ^= 1;
   EXPECT_THAT(plan->GetMatmulAlgorithm(bad_flags_algorithm, workspace_size),
               StatusIs(absl::StatusCode::kFailedPrecondition));
+}
+
+TEST_F(CudaBlasLtTest, F64EmulatedFixedPointGemm) {
+#if CUDA_VERSION < 12090
+  GTEST_SKIP() << "FP64 fixed-point emulation requires CUDA >= 12.9.";
+#endif
+  auto* cuda_cc = executor_->GetDeviceDescription()
+                      .gpu_compute_capability()
+                      .cuda_compute_capability();
+  if (!cuda_cc->IsAtLeastAmpere()) {
+    GTEST_SKIP() << "FP64 fixed-point emulation requires Ampere or newer.";
+  }
+
+  constexpr int64_t kDim = 256;
+  constexpr size_t kWorkspaceBytes = 128ULL * 1024 * 1024;
+  std::vector<double> h_a(kDim * kDim);
+  std::vector<double> h_b(kDim * kDim);
+  for (size_t i = 0; i < h_a.size(); ++i) {
+    h_a[i] = static_cast<double>((i * 1315423911ULL) % 10000) / 10000.0 - 0.5;
+    h_b[i] = static_cast<double>((i * 2654435761ULL) % 10000) / 10000.0 - 0.5;
+  }
+
+  DeviceAddress<double> d_a = executor_->AllocateArray<double>(h_a.size());
+  DeviceAddress<double> d_b = executor_->AllocateArray<double>(h_b.size());
+  DeviceAddress<double> d_c_ref = executor_->AllocateArray<double>(h_a.size());
+  DeviceAddress<double> d_c_emu = executor_->AllocateArray<double>(h_a.size());
+  DeviceAddressBase workspace = executor_->Allocate(kWorkspaceBytes);
+
+  ASSERT_OK(stream_->Memcpy(&d_a, h_a.data(), h_a.size() * sizeof(double)));
+  ASSERT_OK(stream_->Memcpy(&d_b, h_b.data(), h_b.size() * sizeof(double)));
+  ASSERT_OK(stream_->MemZero(&d_c_ref, h_a.size() * sizeof(double)));
+  ASSERT_OK(stream_->MemZero(&d_c_emu, h_a.size() * sizeof(double)));
+
+  gpu::MatrixLayout layout(xla::PrimitiveType::F64, kDim, kDim,
+                           gpu::MatrixLayout::Order::kColumnMajor);
+
+  auto make_args = [&](DeviceAddress<double>& out) {
+    return gpu::BlasLt::MemoryArgs{
+        /*a=*/d_a,
+        /*b=*/d_b,
+        /*c=*/out,
+        /*d=*/out,
+        /*bias=*/DeviceAddressBase{},
+        /*aux=*/DeviceAddressBase{},
+        /*a_scale=*/DeviceAddressBase{},
+        /*b_scale=*/DeviceAddressBase{},
+        /*c_scale=*/DeviceAddressBase{},
+        /*d_scale=*/DeviceAddressBase{},
+        /*d_amax=*/{DeviceAddressBase{}},
+        workspace,
+        /*scratch_allocator=*/nullptr,
+    };
+  };
+
+  // Run native FP64 reference.
+  gpu::GemmConfig ref_cfg = {
+      layout,                           // lhs_layout
+      layout,                           // rhs_layout
+      layout,                           // c_layout
+      layout,                           // output_layout
+      {1.0, 0.0},                       // alpha
+      0.0,                              // beta
+      0,                                // compute_precision
+      xla::PrecisionConfig::ALG_UNSET,  // precision_algorithm
+      std::nullopt,                     // algorithm
+      false,                            // grad_x
+      false,                            // grad_y
+      gpu::ScaleMode::kNone,            // scale_mode
+      blas::ComputationType::kF64,      // compute_type
+  };
+  ASSERT_OK_AND_ASSIGN(
+      auto ref_plan,
+      blas_lt_->GetMatmulPlan(ref_cfg, gpu::BlasLt::Epilogue::kDefault));
+  ASSERT_OK_AND_ASSIGN(auto ref_algos,
+                       ref_plan->GetAlgorithms(16, kWorkspaceBytes));
+  ASSERT_FALSE(ref_algos.empty());
+  ASSERT_OK(ref_plan->SetAlgorithm(ref_algos[0]));
+  ASSERT_OK(ref_plan->ExecuteOnStream(stream_.get(), make_args(d_c_ref),
+                                      nullptr));
+
+  // Run emulated FP64 with EAGER strategy so cuBLASLt selects Ozaki emulation.
+  gpu::GemmConfig emu_cfg = ref_cfg;
+  emu_cfg.compute_type = blas::ComputationType::kF64EmulatedFixedPoint;
+  emu_cfg.emulation_strategy = blas::EmulationStrategy::kEager;
+  ASSERT_OK_AND_ASSIGN(
+      auto emu_plan,
+      blas_lt_->GetMatmulPlan(emu_cfg, gpu::BlasLt::Epilogue::kDefault));
+  ASSERT_OK_AND_ASSIGN(auto emu_algos,
+                       emu_plan->GetAlgorithms(16, kWorkspaceBytes));
+  ASSERT_FALSE(emu_algos.empty());
+  // Emulated fixed-point matmul requires non-trivial workspace for slices,
+  // distinguishing it from native FP64 fallback.
+  EXPECT_GT(emu_algos[0].workspace_size, 0);
+
+  // Verify algorithm proto serialization & reconstruction round-trips cleanly.
+  ASSERT_OK_AND_ASSIGN(gpu::BlasLtMatmulAlgorithm algo_desc,
+                       emu_plan->GetBlasLtMatmulAlgorithm(emu_algos[0]));
+  ASSERT_OK_AND_ASSIGN(
+      gpu::BlasLt::MatmulAlgorithm reconstructed,
+      emu_plan->GetMatmulAlgorithm(algo_desc, kWorkspaceBytes));
+  ASSERT_OK(emu_plan->SetAlgorithm(reconstructed));
+  ASSERT_OK(emu_plan->ExecuteOnStream(stream_.get(), make_args(d_c_emu),
+                                      nullptr));
+
+  std::vector<double> h_ref(h_a.size());
+  std::vector<double> h_emu(h_a.size());
+  ASSERT_OK(stream_->Memcpy(h_ref.data(), d_c_ref,
+                            h_ref.size() * sizeof(double)));
+  ASSERT_OK(stream_->Memcpy(h_emu.data(), d_c_emu,
+                            h_emu.size() * sizeof(double)));
+  ASSERT_OK(stream_->BlockHostUntilDone());
+
+  double max_abs_err = 0.0;
+  for (size_t i = 0; i < h_ref.size(); ++i) {
+    max_abs_err = std::max(max_abs_err, std::abs(h_ref[i] - h_emu[i]));
+  }
+  EXPECT_LT(max_abs_err, 1e-12);
+
+  executor_->Deallocate(&d_a);
+  executor_->Deallocate(&d_b);
+  executor_->Deallocate(&d_c_ref);
+  executor_->Deallocate(&d_c_emu);
+  executor_->Deallocate(&workspace);
 }
 
 }  // namespace

@@ -31,6 +31,7 @@ limitations under the License.
 #include "absl/synchronization/mutex.h"
 #include "third_party/gpus/cuda/include/cublasLt.h"
 #include "third_party/gpus/cuda/include/cublas_v2.h"
+#include "third_party/gpus/cuda/include/cuda.h"
 #include "third_party/gpus/cuda/include/library_types.h"
 #include "xla/stream_executor/blas.h"
 #include "xla/stream_executor/gpu/blas_lt_matmul_algorithm.h"
@@ -54,6 +55,11 @@ class BlasLt : public gpu::BlasLt {
     void operator()(cublasLtMatmulPreference_t handle) const {
       cublasLtMatmulPreferenceDestroy(handle);
     }
+#if CUDA_VERSION >= 12090
+    void operator()(cublasLtEmulationDesc_t handle) const {
+      cublasLtEmulationDescDestroy(handle);
+    }
+#endif
   };
 
   template <typename T>
@@ -84,7 +90,9 @@ class BlasLt : public gpu::BlasLt {
         blas::Transpose trans_a = blas::Transpose::kNoTranspose,
         blas::Transpose trans_b = blas::Transpose::kNoTranspose,
         Epilogue epilogue = Epilogue::kDefault, bool enable_fast_accum = false,
-        PointerMode pointer_mode = PointerMode::kHost);
+        PointerMode pointer_mode = PointerMode::kHost,
+        blas::EmulationStrategy emulation_strategy =
+            blas::EmulationStrategy::kDefault);
 
     cublasComputeType_t compute_type() const;
     cudaDataType_t scale_type() const;
@@ -94,6 +102,11 @@ class BlasLt : public gpu::BlasLt {
    private:
     explicit MatmulDesc(cublasLtMatmulDesc_t handle) : handle_(handle) {}
 
+#if CUDA_VERSION >= 12090
+    // Declared before `handle_` so `handle_` is destroyed first (cuBLASLt
+    // stores a pointer to the emulation descriptor inside the matmul desc).
+    Owned<cublasLtEmulationDesc_t> emulation_desc_;
+#endif
     Owned<cublasLtMatmulDesc_t> handle_;
   };
 

@@ -334,6 +334,7 @@ absl::StatusOr<rocblas_datatype> AsRocBlasComputeType(
     case blas::ComputationType::kF32:
       return rocblas_datatype_f32_r;
     case blas::ComputationType::kF64:
+    case blas::ComputationType::kF64EmulatedFixedPoint:
       return rocblas_datatype_f64_r;
     case blas::ComputationType::kI32:
       return rocblas_datatype_i32_r;

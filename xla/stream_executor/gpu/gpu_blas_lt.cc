@@ -419,6 +419,8 @@ absl::StatusOr<GemmConfig> GemmConfig::FromProto(
                         MatrixLayout::FromProto(proto.output_layout()));
   std::optional<blas::ComputationType> compute_type =
       blas::FromProto(proto.compute_type());
+  ABSL_ASSIGN_OR_RETURN(blas::EmulationStrategy emulation_strategy,
+                        blas::FromProto(proto.emulation_strategy()));
   return GemmConfig{
       std::move(lhs_layout),
       std::move(rhs_layout),
@@ -433,7 +435,8 @@ absl::StatusOr<GemmConfig> GemmConfig::FromProto(
       proto.grad_y(),
       static_cast<ScaleMode>(proto.scale_mode()),
       compute_type,
-      proto.has_d_scale()};
+      proto.has_d_scale(),
+      emulation_strategy};
 }
 
 xla::GemmConfigProto GemmConfig::ToProto() const {
@@ -457,6 +460,7 @@ xla::GemmConfigProto GemmConfig::ToProto() const {
     proto.set_compute_type(blas::ToProto(*compute_type));
   }
   proto.set_has_d_scale(has_d_scale);
+  proto.set_emulation_strategy(blas::ToProto(emulation_strategy));
   return proto;
 }
 

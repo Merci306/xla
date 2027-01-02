@@ -78,6 +78,12 @@ cublasComputeType_t AsCublasComputeType(blas::ComputationType type) {
       return CUBLAS_COMPUTE_32F;
     case blas::ComputationType::kF64:
       return CUBLAS_COMPUTE_64F;
+    case blas::ComputationType::kF64EmulatedFixedPoint:
+#if CUDA_VERSION >= 12090
+      return CUBLAS_COMPUTE_64F_EMULATED_FIXEDPOINT;
+#else
+      return CUBLAS_COMPUTE_64F;
+#endif
     case blas::ComputationType::kI32:
       return CUBLAS_COMPUTE_32I;
     case blas::ComputationType::kF16AsF32:
@@ -88,6 +94,20 @@ cublasComputeType_t AsCublasComputeType(blas::ComputationType type) {
       return CUBLAS_COMPUTE_32F_FAST_TF32;
   }
 }
+
+#if CUDA_VERSION >= 12090
+cublasEmulationStrategy_t AsCublasEmulationStrategy(
+    blas::EmulationStrategy strategy) {
+  switch (strategy) {
+    case blas::EmulationStrategy::kDefault:
+      return CUBLAS_EMULATION_STRATEGY_DEFAULT;
+    case blas::EmulationStrategy::kPerformant:
+      return CUBLAS_EMULATION_STRATEGY_PERFORMANT;
+    case blas::EmulationStrategy::kEager:
+      return CUBLAS_EMULATION_STRATEGY_EAGER;
+  }
+}
+#endif
 
 cublasOperation_t AsCublasOperation(blas::Transpose trans) {
   switch (trans) {

@@ -32,4 +32,12 @@ enum BlasComputationTypeProto {
   BLAS_COMPUTATION_TYPE_F16_AS_F32 = 5;   // Allow downcast to F16 precision.
   BLAS_COMPUTATION_TYPE_BF16_AS_F32 = 6;  // Allow downcast to BF16 precision.
   BLAS_COMPUTATION_TYPE_TF32_AS_F32 = 7;  // Allow downcast to TF32 precision.
+  // Fixed-point emulation (e.g., cuBLAS Ozaki scheme) for FP64 matmuls.
+  BLAS_COMPUTATION_TYPE_F64_EMULATED_FIXEDPOINT = 8;
+}
+
+enum BlasEmulationStrategyProto {
+  BLAS_EMULATION_STRATEGY_DEFAULT = 0;
+  BLAS_EMULATION_STRATEGY_PERFORMANT = 1;
+  BLAS_EMULATION_STRATEGY_EAGER = 2;
 }

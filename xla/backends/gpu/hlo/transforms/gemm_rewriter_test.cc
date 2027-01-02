@@ -30,16 +30,20 @@ limitations under the License.
 #include "absl/strings/str_replace.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
+#include "xla/backends/gpu/core/backend_configs.pb.h"
 #include "xla/backends/gpu/hlo/transforms/gemm_rewriter_test_lib.h"
 #include "xla/error_spec.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
+#include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/testlib/filecheck.h"
 #include "xla/hlo/testlib/pattern_matcher_gmock.h"
 #include "xla/hlo/testlib/test.h"
 #include "xla/service/hlo_module_config.h"
 #include "xla/service/hlo_verifier.h"
 #include "xla/service/pattern_matcher.h"
+#include "xla/shape_util.h"
+#include "xla/stream_executor/blas.pb.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/semantic_version.h"
@@ -4033,6 +4037,126 @@ ENTRY main {
 ; CHECK: %[[GTE:.*]] = f32[24,16,8]{2,1,0} get-tuple-element(%[[GEMM]]), index=0
 ; CHECK: ROOT {{.*}} = f32[2,3,4,16,8]{4,3,2,1,0} bitcast(%[[GTE]])
 )");
+}
+
+TEST_F(GemmRewriteTest, Fp64EmulationRewritesF64DotAndSizesWorkspace) {
+  const char* hlo_text = R"(
+HloModule Fp64Emulation
+
+ENTRY main {
+  p0 = f64[256,256]{1,0} parameter(0)
+  p1 = f64[256,256]{1,0} parameter(1)
+  dot = f64[256,256]{1,0} dot(p0, p1),
+      lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  zero = f64[] constant(0)
+  zero_bcast = f64[256,256]{1,0} broadcast(zero), dimensions={}
+  ROOT relu = f64[256,256]{1,0} maximum(dot, zero_bcast)
+})";
+
+  // With emulation enabled on CUDA >= 12.9: sets fp64_emulation_strategy,
+  // sizes workspace >= 72 MiB, and keeps epilogue=DEFAULT (no ReLU fusion
+  // because cuBLASLt falls back to native FP64 for non-default epilogues).
+  {
+    HloModuleConfig config = GetModuleConfigForTest();
+    config.mutable_debug_options().set_xla_gpu_cublas_fp64_emulation_strategy(
+        DebugOptions::FP64_EMULATION_STRATEGY_EAGER);
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         ParseAndReturnVerifiedModule(hlo_text, config));
+    GemmRewriter pass(se::CudaComputeCapability::Ampere(),
+                      se::SemanticVersion{12, 9, 0});
+    ASSERT_OK_AND_ASSIGN(bool changed, pass.Run(module.get()));
+    EXPECT_TRUE(changed);
+    const HloInstruction* gemm = nullptr;
+    for (const HloInstruction* instr :
+         module->entry_computation()->instructions()) {
+      if (instr->opcode() == HloOpcode::kCustomCall) {
+        gemm = instr;
+        break;
+      }
+    }
+    ASSERT_NE(gemm, nullptr);
+    ASSERT_OK_AND_ASSIGN(auto gpu_config,
+                         gemm->backend_config<GpuBackendConfig>());
+    const GemmBackendConfig& gemm_config = gpu_config.gemm_backend_config();
+    EXPECT_TRUE(gemm_config.has_fp64_emulation_strategy());
+    EXPECT_EQ(gemm_config.fp64_emulation_strategy(),
+              xla::BLAS_EMULATION_STRATEGY_EAGER);
+    EXPECT_EQ(gemm_config.epilogue(), GemmBackendConfig::DEFAULT);
+    ASSERT_TRUE(gemm->shape().IsTuple());
+    EXPECT_GE(ShapeUtil::ByteSizeOf(gemm->shape().tuple_shapes().back()),
+              72LL * 1024 * 1024);
+  }
+
+  // With CUDA < 12.9, emulation must remain disabled.
+  {
+    HloModuleConfig config = GetModuleConfigForTest();
+    config.mutable_debug_options().set_xla_gpu_cublas_fp64_emulation_strategy(
+        DebugOptions::FP64_EMULATION_STRATEGY_EAGER);
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         ParseAndReturnVerifiedModule(hlo_text, config));
+    GemmRewriter pass(se::CudaComputeCapability::Ampere(),
+                      se::SemanticVersion{12, 8, 0});
+    ASSERT_OK_AND_ASSIGN(bool changed, pass.Run(module.get()));
+    EXPECT_TRUE(changed);
+    const HloInstruction* gemm = nullptr;
+    for (const HloInstruction* instr :
+         module->entry_computation()->instructions()) {
+      if (instr->opcode() == HloOpcode::kCustomCall) {
+        gemm = instr;
+        break;
+      }
+    }
+    ASSERT_NE(gemm, nullptr);
+    ASSERT_OK_AND_ASSIGN(auto gpu_config,
+                         gemm->backend_config<GpuBackendConfig>());
+    EXPECT_FALSE(
+        gpu_config.gemm_backend_config().has_fp64_emulation_strategy());
+  }
+
+  // With flag OFF (default), emulation must remain disabled.
+  {
+    HloModuleConfig config = GetModuleConfigForTest();
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         ParseAndReturnVerifiedModule(hlo_text, config));
+    GemmRewriter pass(se::CudaComputeCapability::Ampere(),
+                      se::SemanticVersion{12, 9, 0});
+    ASSERT_OK_AND_ASSIGN(bool changed, pass.Run(module.get()));
+    EXPECT_TRUE(changed);
+    const HloInstruction* gemm = nullptr;
+    for (const HloInstruction* instr :
+         module->entry_computation()->instructions()) {
+      if (instr->opcode() == HloOpcode::kCustomCall) {
+        gemm = instr;
+        break;
+      }
+    }
+    ASSERT_NE(gemm, nullptr);
+    ASSERT_OK_AND_ASSIGN(auto gpu_config,
+                         gemm->backend_config<GpuBackendConfig>());
+    EXPECT_FALSE(
+        gpu_config.gemm_backend_config().has_fp64_emulation_strategy());
+  }
+}
+
+TEST_F(GemmRewriteTest, Fp64EmulationEndToEndCorrectness) {
+  if (!IsCuda()) {
+    GTEST_SKIP() << "cuBLAS FP64 emulation is CUDA-only.";
+  }
+  const char* hlo_text = R"(
+HloModule Fp64EmulationE2E
+
+ENTRY main {
+  p0 = f64[256,256]{1,0} parameter(0)
+  p1 = f64[256,256]{1,0} parameter(1)
+  ROOT dot = f64[256,256]{1,0} dot(p0, p1),
+      lhs_contracting_dims={1}, rhs_contracting_dims={0}
+})";
+  HloModuleConfig config = GetModuleConfigForTest();
+  config.mutable_debug_options().set_xla_gpu_cublas_fp64_emulation_strategy(
+      DebugOptions::FP64_EMULATION_STRATEGY_EAGER);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(hlo_text, config));
+  EXPECT_TRUE(RunAndCompare(std::move(module), ErrorSpec{1e-11, 1e-11}));
 }
 
 }  // namespace

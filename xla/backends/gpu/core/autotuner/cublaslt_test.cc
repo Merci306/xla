@@ -507,6 +507,47 @@ TEST_F(CublasLtBackendTest, EstimateConfigsReturnsErrorForUnsupportedInputs) {
               StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
+TEST_F(CublasLtBackendTest, GetDefaultConfigPreservesFp64EmulationWorkspace) {
+  const char* kFp64EmulatedHlo = R"(
+HloModule module
+
+ENTRY main {
+  p0 = f64[256,256]{1,0} parameter(0)
+  p1 = f64[256,256]{1,0} parameter(1)
+  %custom-call.1 = (f64[256,256]{1,0}, s8[83886080]{0}) custom-call(p0, p1),
+    custom_call_target="__cublas$lt$matmul",
+    backend_config={
+      "gemm_backend_config":{
+        "selected_algorithm":"0",
+        "alpha_real":1,
+        "beta":0,
+        "dot_dimension_numbers":{
+          "lhs_contracting_dimensions":["1"],
+          "rhs_contracting_dimensions":["0"],
+          "lhs_batch_dimensions":[],
+          "rhs_batch_dimensions":[]
+        },
+        "alpha_imag":0,
+        "precision_config":{
+          "operand_precision":["DEFAULT","DEFAULT"],
+          "algorithm":"ALG_UNSET"
+        },
+        "epilogue":"DEFAULT",
+        "fp64_emulation_strategy":"BLAS_EMULATION_STRATEGY_EAGER"
+      }
+    }
+  ROOT %get-tuple-element = f64[256,256]{1,0} get-tuple-element(%custom-call.1), index=0
+})";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kFp64EmulatedHlo));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<BackendConfig> config,
+      backend_.GetDefaultConfig(
+          *module->entry_computation()->root_instruction()->operand(0)));
+  ASSERT_TRUE(config->has_gemm());
+  EXPECT_EQ(config->gemm().autotune_workspace_size(), 83886080);
+}
+
 }  // namespace
 }  // namespace gpu
 }  // namespace xla

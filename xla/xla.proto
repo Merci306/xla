@@ -610,6 +610,22 @@ message DebugOptions {
     DETERMINISTIC_OPS_TRITON_MODE_UNCHECKED = 2;
   }
 
+  // Controls whether cuBLAS fixed-point FP64 emulation (Ozaki scheme) is used
+  // for F64/C128 GEMMs on CUDA >= 12.9.
+  enum Fp64EmulationStrategy {
+    FP64_EMULATION_STRATEGY_UNSET = 0;
+    // Disable FP64 emulation; always use native FP64 compute (default).
+    FP64_EMULATION_STRATEGY_OFF = 1;
+    // Enable FP64 emulation using CUBLAS_EMULATION_STRATEGY_DEFAULT
+    // (equivalent to PERFORMANT unless CUBLAS_EMULATION_STRATEGY env var is
+    // set).
+    FP64_EMULATION_STRATEGY_DEFAULT = 2;
+    // Enable FP64 emulation when cuBLAS estimates a performance benefit.
+    FP64_EMULATION_STRATEGY_PERFORMANT = 3;
+    // Enable FP64 emulation whenever supported by cuBLAS.
+    FP64_EMULATION_STRATEGY_EAGER = 4;
+  }
+
   // Filter which allows enabling NCCL symmetric buffers for a subset of
   // collectives based on their type and size.
   message CollectiveFilter {
@@ -2280,7 +2296,11 @@ message DebugOptions {
   // zero padding and can disable some TMA loads.
   optional bool xla_gpu_unsupported_triton_poison_oob_loads = 605;
 
-  // Next id: 606
+  // Controls cuBLAS fixed-point FP64 emulation (Ozaki scheme) for F64/C128
+  // matrix multiplications on CUDA >= 12.9.
+  optional Fp64EmulationStrategy xla_gpu_cublas_fp64_emulation_strategy = 606;
+
+  // Next id: 607
 
   // Extra options to pass to the compilation backend (e.g. LLVM); specific
   // interpretation of these values is left to the backend.

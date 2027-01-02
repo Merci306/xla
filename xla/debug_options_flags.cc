@@ -649,6 +649,8 @@ DebugOptions DefaultDebugOptionsIgnoringFlags() {
       DebugOptions::CUDNN_DEVICELESS_COMPILATION_DISABLED);
   opts.set_xla_gpu_experimental_deterministic_ops_triton(
       DebugOptions::DETERMINISTIC_OPS_TRITON_MODE_OFF);
+  opts.set_xla_gpu_cublas_fp64_emulation_strategy(
+      DebugOptions::FP64_EMULATION_STRATEGY_OFF);
   // Pre-populate all default autotune backends so that modifier flags (e.g.
   // +cudnn, -triton) can apply to the full default set.
   for (int i = 0; i < autotuner::Backend_descriptor()->value_count(); ++i) {
@@ -4540,6 +4542,27 @@ void MakeDebugOptionsFlags(std::vector<tsl::Flag>* flag_list,
         "--xla_gpu_exclude_nondeterministic_ops). Supported modes: 'off' "
         "(default) and 'unchecked' (enables Triton and skips correctness "
         "checks)."));
+    auto setter_for_xla_gpu_cublas_fp64_emulation_strategy =
+        [debug_options](absl::string_view input) {
+          DebugOptions::Fp64EmulationStrategy strategy;
+          if (!DebugOptions::Fp64EmulationStrategy_Parse(
+                  absl::StrCat("FP64_EMULATION_STRATEGY_",
+                               absl::AsciiStrToUpper(input)),
+                  &strategy) ||
+              strategy == DebugOptions::FP64_EMULATION_STRATEGY_UNSET) {
+            return false;
+          }
+          debug_options->set_xla_gpu_cublas_fp64_emulation_strategy(strategy);
+          return true;
+        };
+    flag_list->push_back(tsl::Flag(
+        "xla_gpu_cublas_fp64_emulation_strategy",
+        setter_for_xla_gpu_cublas_fp64_emulation_strategy,
+        /*default_value_for_display=*/"off",
+        "Controls cuBLAS fixed-point FP64 emulation (Ozaki scheme) for "
+        "F64/C128 matmuls on CUDA >= 12.9. Supported modes: 'off' (default), "
+        "'default' (cuBLAS default/env var), 'performant' (emulate when "
+        "faster), and 'eager' (emulate whenever supported)."));
     flag_list->push_back(tsl::Flag(
         "xla_gpu_require_exact_blas_lt_algorithm",
         bool_setter_for(

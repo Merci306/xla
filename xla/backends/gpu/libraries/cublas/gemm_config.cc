@@ -474,6 +474,16 @@ int64_t GetLeadingDim(const MatrixLayout& layout, int64_t row_dim,
       static_cast<se::gpu::ScaleMode>(config.scale_mode()), gpu_version);
   if (gemm_config.ok()) {
     gemm_config->has_d_scale = config.has_d_scale();
+    if (config.has_fp64_emulation_strategy() && gpu_version.IsCuda() &&
+        (output_shape.element_type() == F64 ||
+         output_shape.element_type() == C128)) {
+      ABSL_ASSIGN_OR_RETURN(
+          se::blas::EmulationStrategy emulation_strategy,
+          se::blas::FromProto(config.fp64_emulation_strategy()));
+      gemm_config->compute_type =
+          se::blas::ComputationType::kF64EmulatedFixedPoint;
+      gemm_config->emulation_strategy = emulation_strategy;
+    }
   }
   return gemm_config;
 }

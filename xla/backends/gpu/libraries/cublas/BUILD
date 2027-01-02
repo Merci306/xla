@@ -75,10 +75,14 @@ xla_cc_test(
     deps = [
         ":gemm_config",
         "//xla:shape_util",
+        "//xla/backends/gpu/core:backend_configs_proto_cc",
         "//xla/hlo/ir:hlo",
         "//xla/hlo/parser:hlo_parser",
         "//xla/hlo/testlib:hlo_hardware_independent_test_base",
         "//xla/hlo/testlib:test",
+        "//xla/stream_executor:blas",
+        "//xla/stream_executor:device_description",
+        "//xla/stream_executor/cuda:cuda_compute_capability",
         "//xla/tests:xla_internal_test_main",  # build_cleaner: keep
         "//xla/tsl/platform:statusor",
         "@com_google_absl//absl/status:status_matchers",

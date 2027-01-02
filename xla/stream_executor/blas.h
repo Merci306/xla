@@ -108,7 +108,23 @@ enum class ComputationType {
   kF16AsF32,   // Allow downcast to F16 precision.
   kBF16AsF32,  // Allow downcast to BF16 precision.
   kTF32AsF32,  // Allow downcast to TF32 precision.
+  // Fixed-point emulation (e.g., cuBLAS Ozaki scheme) for FP64 matmuls.
+  kF64EmulatedFixedPoint,
 };
+
+// Strategy controlling when BLAS floating-point emulation is used.
+enum class EmulationStrategy {
+  kDefault,     // Library default (PERFORMANT unless overridden by env var).
+  kPerformant,  // Use emulation when the library estimates a speedup.
+  kEager,       // Use emulation whenever supported.
+};
+
+std::string EmulationStrategyString(EmulationStrategy strategy);
+
+xla::BlasEmulationStrategyProto ToProto(EmulationStrategy strategy);
+
+absl::StatusOr<EmulationStrategy> FromProto(
+    xla::BlasEmulationStrategyProto strategy);
 
 // Call context information for GEMM API calls
 // This is extra information that can optionally be passed down to the blas
@@ -690,6 +706,7 @@ class BlasSupport {
           return detail::is_any_of<CType, Eigen::half, Eigen::bfloat16, float,
                                    std::complex<float>>();
         case blas::ComputationType::kF64:
+        case blas::ComputationType::kF64EmulatedFixedPoint:
           return detail::is_any_of<CType, double, std::complex<double>>();
         case blas::ComputationType::kI32:
           return std::is_same_v<CType, int32_t>;

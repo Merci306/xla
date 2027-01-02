@@ -901,6 +901,37 @@ class GemmRewriterVisitor : public DfsHloRewriteVisitor {
             absl::string_view gemm_custom_call_target,
             GetNonFp8GemmCustomCallTarget(*instr, gemm_backend_config));
         const Shape& output_shape = instr->shape();
+        if (gemm_custom_call_target == kCublasLtMatmulCallTarget &&
+            gpu_version_.IsCuda() &&
+            toolkit_version_ >= se::SemanticVersion{12, 9, 0} &&
+            ((lhs->shape().element_type() == F64 &&
+              rhs->shape().element_type() == F64 &&
+              output_shape.element_type() == F64) ||
+             (lhs->shape().element_type() == C128 &&
+              rhs->shape().element_type() == C128 &&
+              output_shape.element_type() == C128))) {
+          switch (instr->GetModule()
+                      ->config()
+                      .debug_options()
+                      .xla_gpu_cublas_fp64_emulation_strategy()) {
+            case DebugOptions::FP64_EMULATION_STRATEGY_DEFAULT:
+              gemm_backend_config.set_fp64_emulation_strategy(
+                  xla::BLAS_EMULATION_STRATEGY_DEFAULT);
+              break;
+            case DebugOptions::FP64_EMULATION_STRATEGY_PERFORMANT:
+              gemm_backend_config.set_fp64_emulation_strategy(
+                  xla::BLAS_EMULATION_STRATEGY_PERFORMANT);
+              break;
+            case DebugOptions::FP64_EMULATION_STRATEGY_EAGER:
+              gemm_backend_config.set_fp64_emulation_strategy(
+                  xla::BLAS_EMULATION_STRATEGY_EAGER);
+              break;
+            case DebugOptions::FP64_EMULATION_STRATEGY_UNSET:
+            case DebugOptions::FP64_EMULATION_STRATEGY_OFF:
+            default:
+              break;
+          }
+        }
         HloInstruction* gemm_call =
             instr->AddInstruction(HloInstruction::CreateCustomCall(
                 output_shape,
@@ -2333,6 +2364,11 @@ class GemmRewriterVisitor : public DfsHloRewriteVisitor {
     ABSL_ASSIGN_OR_RETURN(auto gpu_config,
                           gemm->backend_config<GpuBackendConfig>());
     GemmBackendConfig& config = GetMutableGemmBackendConfig(gpu_config);
+    // cuBLASLt falls back to native FP64 for non-default epilogues, forfeiting
+    // FP64 fixed-point emulation speedup.
+    if (config.has_fp64_emulation_strategy()) {
+      return false;
+    }
     // # output column dims == # non-contracting rhs operand dims.
     const DotDimensionNumbers& dot_dims = config.dot_dimension_numbers();
     size_t num_col_dims = gemm->operand(1)->shape().dimensions().size() -
@@ -2473,7 +2509,7 @@ class GemmRewriterVisitor : public DfsHloRewriteVisitor {
                           gemm->backend_config<GpuBackendConfig>());
     GemmBackendConfig& config = GetMutableGemmBackendConfig(gpu_config);
     // The activation follows the D scale, but hipBLASLt applies it before.
-    if (config.has_d_scale()) {
+    if (config.has_d_scale() || config.has_fp64_emulation_strategy()) {
       return absl::OkStatus();
     }
     if (config.epilogue() == GemmBackendConfig::DEFAULT) {
@@ -2541,6 +2577,9 @@ class GemmRewriterVisitor : public DfsHloRewriteVisitor {
     ABSL_ASSIGN_OR_RETURN(auto gpu_config,
                           gemm->backend_config<GpuBackendConfig>());
     GemmBackendConfig& config = GetMutableGemmBackendConfig(gpu_config);
+    if (config.has_fp64_emulation_strategy()) {
+      return absl::OkStatus();
+    }
 
     if (config.epilogue() == GemmBackendConfig::DEFAULT) {
       config.set_epilogue(has_aux ? GemmBackendConfig::GELU_AUX
@@ -2631,7 +2670,7 @@ class GemmRewriterVisitor : public DfsHloRewriteVisitor {
                           gemm->backend_config<GpuBackendConfig>());
     GemmBackendConfig& config = GetMutableGemmBackendConfig(gpu_config);
     // The activation follows the D scale, but hipBLASLt applies it before.
-    if (config.has_d_scale()) {
+    if (config.has_d_scale() || config.has_fp64_emulation_strategy()) {
       return absl::OkStatus();
     }
 
@@ -3157,6 +3196,7 @@ class GemmWorkspaceRewriteVisitor : public DfsHloRewriteVisitor {
 
   absl::Status HandleCustomCall(HloInstruction* instr) override {
     bool has_aux_output = false;
+    bool has_fp64_emulation = false;
     if (instr->custom_call_target() == kCublasLtMatmulCallTarget ||
         instr->custom_call_target() == kCublasLtMatmulF8CallTarget) {
       ABSL_ASSIGN_OR_RETURN(
@@ -3164,6 +3204,9 @@ class GemmWorkspaceRewriteVisitor : public DfsHloRewriteVisitor {
           instr->backend_config<xla::gpu::GpuBackendConfig>());
       const xla::gpu::GemmBackendConfig& config =
           gpu_config.gemm_backend_config();
+      has_fp64_emulation =
+          instr->custom_call_target() == kCublasLtMatmulCallTarget &&
+          config.has_fp64_emulation_strategy();
       xla::gpu::GemmBackendConfig_Epilogue epilogue = config.epilogue();
       ABSL_ASSIGN_OR_RETURN(
           has_aux_output,
@@ -3200,6 +3243,27 @@ class GemmWorkspaceRewriteVisitor : public DfsHloRewriteVisitor {
       } else if (rocm_cc->gfx_version() == "gfx950") {
         workspace = GemmConfig::kGFX950Workspace;
       }
+    }
+
+    // cuBLAS fixed-point FP64 emulation (Ozaki scheme) decomposes FP64/C128
+    // matrices into low-precision slices in user workspace memory and falls
+    // back to native FP64 if workspace is too small (~67 MiB base + ~2x matrix
+    // bytes for F64, ~3x for C128).
+    if (has_fp64_emulation && instr->operand_count() >= 2) {
+      constexpr int64_t kFp64EmulationBaseWorkspace = 72LL * 1024 * 1024;
+      constexpr int64_t kFp64EmulationMaxWorkspace = 1024LL * 1024 * 1024;
+      const Shape& out_shape = instr->shape().IsTuple()
+                                   ? instr->shape().tuple_shapes(0)
+                                   : instr->shape();
+      int64_t total_matrix_bytes =
+          ShapeUtil::ByteSizeOf(instr->operand(0)->shape()) +
+          ShapeUtil::ByteSizeOf(instr->operand(1)->shape()) +
+          ShapeUtil::ByteSizeOf(out_shape);
+      int64_t multiplier = out_shape.element_type() == C128 ? 3 : 2;
+      int64_t emulation_workspace = std::min(
+          kFp64EmulationMaxWorkspace,
+          kFp64EmulationBaseWorkspace + multiplier * total_matrix_bytes);
+      workspace = std::max(workspace, emulation_workspace);
     }
 
     // We do not know the workspace size required by cuBLAS, but we can guess

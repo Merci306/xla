@@ -62,6 +62,7 @@ void ExpectGemmConfigEq(const GemmConfig& lhs, const GemmConfig& rhs) {
   EXPECT_EQ(lhs.scale_mode, rhs.scale_mode);
   EXPECT_EQ(lhs.compute_type, rhs.compute_type);
   EXPECT_EQ(lhs.has_d_scale, rhs.has_d_scale);
+  EXPECT_EQ(lhs.emulation_strategy, rhs.emulation_strategy);
 }
 
 // Helper to compare GemmConfig structs.
@@ -152,6 +153,32 @@ TEST(GemmConfigTest, ProtoConversionWithOptionals) {
   xla::GemmConfigProto proto = original_config.ToProto();
   ASSERT_OK_AND_ASSIGN(auto round_tripped_config, GemmConfig::FromProto(proto));
 
+  ExpectGemmConfigEq(original_config, round_tripped_config);
+}
+
+TEST(GemmConfigTest, ProtoConversionFp64Emulation) {
+  MatrixLayout layout(xla::PrimitiveType::F64, 64, 64,
+                      MatrixLayout::Order::kColumnMajor);
+  GemmConfig original_config = {
+      layout,                                         // lhs_layout
+      layout,                                         // rhs_layout
+      layout,                                         // c_layout
+      layout,                                         // output_layout
+      {1.0, 0.0},                                     // alpha
+      0.0,                                            // beta
+      0,                                              // compute_precision
+      xla::PrecisionConfig::ALG_UNSET,                // precision_algorithm
+      std::nullopt,                                   // algorithm
+      false,                                          // grad_x
+      false,                                          // grad_y
+      ScaleMode::kNone,                               // scale_mode
+      blas::ComputationType::kF64EmulatedFixedPoint,  // compute_type
+      false,                                          // has_d_scale
+      blas::EmulationStrategy::kEager,                // emulation_strategy
+  };
+
+  xla::GemmConfigProto proto = original_config.ToProto();
+  ASSERT_OK_AND_ASSIGN(auto round_tripped_config, GemmConfig::FromProto(proto));
   ExpectGemmConfigEq(original_config, round_tripped_config);
 }
 

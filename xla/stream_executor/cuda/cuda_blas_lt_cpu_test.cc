@@ -21,6 +21,7 @@ limitations under the License.
 
 #include "third_party/gpus/cuda/include/cublasLt.h"
 #include "third_party/gpus/cuda/include/cublas_api.h"
+#include "third_party/gpus/cuda/include/cuda.h"
 #include "third_party/gpus/cuda/include/library_types.h"
 #include "xla/stream_executor/blas.h"
 #include "xla/stream_executor/cuda/cuda_blas_lt.h"
@@ -52,6 +53,20 @@ TEST(CudaBlasLtCpuTest, MatmulDescCreateAndDestroy) {
   EXPECT_EQ(desc.compute_type(), CUBLAS_COMPUTE_32F);
   EXPECT_EQ(desc.scale_type(), CUDA_R_32F);
   EXPECT_EQ(desc.pointer_mode(), CUBLASLT_POINTER_MODE_HOST);
+}
+
+TEST(CudaBlasLtCpuTest, MatmulDescFp64EmulatedFixedPointCreateAndDestroy) {
+  ASSERT_OK_AND_ASSIGN(
+      BlasLt::MatmulDesc desc,
+      BlasLt::MatmulDesc::Create(blas::ComputationType::kF64EmulatedFixedPoint,
+                                 blas::DataType::kDouble));
+  EXPECT_NE(desc.get(), nullptr);
+#if CUDA_VERSION >= 12090
+  EXPECT_EQ(desc.compute_type(), CUBLAS_COMPUTE_64F_EMULATED_FIXEDPOINT);
+#else
+  EXPECT_EQ(desc.compute_type(), CUBLAS_COMPUTE_64F);
+#endif
+  EXPECT_EQ(desc.scale_type(), CUDA_R_64F);
 }
 
 TEST(CudaBlasLtCpuTest, GetMatmulPlanAndDestroy) {

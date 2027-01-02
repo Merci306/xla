@@ -338,8 +338,19 @@ CublasLtBackend::GetDefaultConfig(const HloInstruction& instr) {
   // deviceless compilation and lets the thunk pick heuristic rank 0 at runtime.
   gemm_key->set_algorithm(0);
   // We don't know the workspace size in advance, so we pick a reasonably large
-  // value that is likely to be sufficient.
-  gemm_key->set_autotune_workspace_size(4194304);  // 4MiB
+  // value that is likely to be sufficient. Preserve larger workspaces already
+  // sized for FP64 fixed-point emulation so non-autotuned runs keep emulation.
+  int64_t workspace_size = 4194304;  // 4MiB
+  if (auto gpu_config = instr.backend_config<GpuBackendConfig>();
+      gpu_config.ok() &&
+      gpu_config->gemm_backend_config().has_fp64_emulation_strategy() &&
+      instr.shape().IsTuple() && !instr.shape().tuple_shapes().empty()) {
+    const Shape& ws_shape = instr.shape().tuple_shapes().back();
+    if (ws_shape.element_type() == S8 && ws_shape.dimensions().size() == 1) {
+      workspace_size = std::max(workspace_size, ShapeUtil::ByteSizeOf(ws_shape));
+    }
+  }
+  gemm_key->set_autotune_workspace_size(workspace_size);
   return config;
 }
 
