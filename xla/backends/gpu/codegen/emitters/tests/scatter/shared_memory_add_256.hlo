@@ -1,0 +1,32 @@
+// RUN: gpu_fusion_to_mlir %s | emitters_opt -xla-test-optimize | FileCheck %s
+// RUN: gpu_test_correctness %s
+
+add {
+  %p0 = f32[] parameter(0)
+  %p1 = f32[] parameter(1)
+  ROOT %sum = f32[] add(%p0, %p1)
+}
+
+scatter {
+  %operand = f32[256] parameter(0)
+  %indices = s32[131072,1] parameter(1)
+  %update = f32[131072,1] parameter(2)
+
+  ROOT %scatter = f32[256] scatter(
+      f32[256] %operand,
+      s32[131072,1] %indices,
+      f32[131072,1] %update
+    ),
+    update_window_dims={1},
+    inserted_window_dims={},
+    scatter_dims_to_operand_dims={0},
+    index_vector_dim=1,
+    unique_indices=false,
+    to_apply=add
+}
+
+// CHECK-LABEL: func.func @main(
+// CHECK: xla_gpu.allocate_shared
+// CHECK: xla.atomic_rmw
+// CHECK: xla_gpu.sync_threads
+// CHECK: xla.atomic_rmw

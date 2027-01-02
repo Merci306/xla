@@ -219,6 +219,32 @@ class ScatterWithDistributedIndices : public ScatterFusion {
   int64_t indices_vector_size_;
 };
 
+// Privatizes small scatter outputs into block-local shared memory (optionally
+// replicated across multiple copies to eliminate shared-memory bank/atomic
+// contention), accumulates updates in a coalesced grid-stride loop, and emits
+// at most one global atomic update per (block, output element).
+class ScatterWithSharedMemory : public ScatterFusion {
+ public:
+  ScatterWithSharedMemory(const HloFusionAnalysis& analysis,
+                          const ScatterDescription& description,
+                          int64_t num_blocks, int64_t num_warps,
+                          int64_t num_copies);
+
+ protected:
+  void ComputeIndexing(SymbolicExprContext* symbolic_expr_context,
+                       IndexingMap* updates_map,
+                       IndexingMap* indices_map) const override;
+
+  absl::Status EmitEntryFunctionImpl(
+      mlir::ImplicitLocOpBuilder& b, const EmitterHelper& helper,
+      const IndexingMap& updates_map, const IndexingMap& indices_map,
+      mlir::ValueRange thread_and_block_ids,
+      mlir::ValueRange output_tensors) const override;
+
+ private:
+  int64_t num_copies_;
+};
+
 std::unique_ptr<ScatterFusion> CreateScatterFusion(
     const HloFusionAnalysis& analysis);
 

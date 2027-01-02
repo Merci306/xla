@@ -26,6 +26,7 @@ limitations under the License.
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/log/vlog_is_on.h"
+#include "absl/numeric/bits.h"
 #include "absl/status/status.h"
 #include "absl/types/span.h"
 #include "llvm/ADT/APFloat.h"
@@ -46,6 +47,7 @@ limitations under the License.
 #include "mlir/IR/Value.h"
 #include "mlir/IR/ValueRange.h"
 #include "mlir/Support/LLVM.h"
+#include "xla/backends/gpu/codegen/emitters/ir/xla_gpu_ops.h"
 #include "xla/backends/gpu/codegen/emitters/mlir_kernel_emitter.h"
 #include "xla/backends/gpu/core/launch_dimensions.h"
 #include "xla/backends/gpu/hlo/analysis/gpu_fusible.h"
@@ -922,6 +924,293 @@ absl::Status ScatterWithDistributedIndices::EmitEntryFunctionImpl(
   return absl::OkStatus();
 }
 
+namespace {
+
+bool IsSimpleAddComputation(const HloComputation* computation) {
+  if (computation->num_parameters() != 2 ||
+      computation->instruction_count() != 3) {
+    return false;
+  }
+  const HloInstruction* root = computation->root_instruction();
+  if (root->opcode() != HloOpcode::kAdd) {
+    return false;
+  }
+  const HloInstruction* p0 = computation->parameter_instruction(0);
+  const HloInstruction* p1 = computation->parameter_instruction(1);
+  return (root->operand(0) == p0 && root->operand(1) == p1) ||
+         (root->operand(0) == p1 && root->operand(1) == p0);
+}
+
+bool SupportsSharedMemoryAtomicAdd(PrimitiveType elem_type,
+                                   const se::DeviceDescription& device_info) {
+  switch (elem_type) {
+    case F32:
+    case S32:
+    case U32:
+    case S64:
+    case U64:
+      return true;
+    case F64: {
+      const auto& gpu_cc = device_info.gpu_compute_capability();
+      if (const auto* cuda_cc = gpu_cc.cuda_compute_capability()) {
+        return cuda_cc->IsAtLeastPascal();
+      }
+      return false;
+    }
+    default:
+      return false;
+  }
+}
+
+Value EmitAddIdentity(ImplicitLocOpBuilder& b, PrimitiveType elem_type,
+                      mlir::Type mlir_type) {
+  if (auto float_type = mlir::dyn_cast<mlir::FloatType>(mlir_type)) {
+    // IEEE-754 negative zero is the exact additive identity: (-0.0) + x == x
+    // for all x, including -0.0, +0.0, infinities, and NaN.
+    APFloat neg_zero =
+        APFloat::getZero(float_type.getFloatSemantics(), /*Negative=*/true);
+    return arith::ConstantFloatOp::create(b, float_type, neg_zero);
+  }
+  return arith::ConstantIntOp::create(b, mlir_type, 0);
+}
+
+Value EmitIsNotIdentity(ImplicitLocOpBuilder& b, Value value, Value identity) {
+  mlir::Type elem_type = value.getType();
+  if (mlir::isa<mlir::FloatType>(elem_type)) {
+    mlir::Type int_type = b.getIntegerType(elem_type.getIntOrFloatBitWidth());
+    Value val_bits = arith::BitcastOp::create(b, int_type, value);
+    Value id_bits = arith::BitcastOp::create(b, int_type, identity);
+    return arith::CmpIOp::create(b, arith::CmpIPredicate::ne, val_bits,
+                                 id_bits);
+  }
+  return arith::CmpIOp::create(b, arith::CmpIPredicate::ne, value, identity);
+}
+
+}  // namespace
+
+ScatterWithSharedMemory::ScatterWithSharedMemory(
+    const HloFusionAnalysis& analysis, const ScatterDescription& description,
+    int64_t num_blocks, int64_t num_warps, int64_t num_copies)
+    : ScatterFusion(analysis, description, /*vector_size=*/1),
+      num_copies_(num_copies) {
+  num_blocks_ = num_blocks;
+  num_warps_ = num_warps;
+}
+
+void ScatterWithSharedMemory::ComputeIndexing(
+    SymbolicExprContext* symbolic_expr_context, IndexingMap* updates_map,
+    IndexingMap* indices_map) const {
+  int64_t block_size = num_warps_ * warp_size_;
+  int64_t total_threads = num_blocks_ * block_size;
+  int64_t num_elements_per_slice = Product(description_.slice_shape);
+  int64_t num_update_elements =
+      description_.num_slices * num_elements_per_slice;
+  int64_t num_iters = CeilOfRatio(num_update_elements, total_threads);
+
+  auto thread_x = CreateDimExpr(MlirKernelFusion::kIndexingMapThreadIdxDims[0],
+                                symbolic_expr_context);
+  auto block_x = CreateDimExpr(MlirKernelFusion::kIndexingMapBlockIdxDims[0],
+                               symbolic_expr_context);
+  auto iter_var = CreateSymbolExpr(0, symbolic_expr_context);
+
+  auto linear_update_idx =
+      block_x * block_size + thread_x + iter_var * total_threads;
+  auto slice_id = linear_update_idx / num_elements_per_slice;
+
+  auto grid_vars = DimVarsFromGPUGrid({block_size, 1, 1, num_blocks_, 1, 1});
+  std::vector<std::pair<SymbolicExpr, Interval>> constraints = {
+      {linear_update_idx, Interval{0, num_update_elements - 1}}};
+
+  if (indices_map) {
+    auto index_dim = CreateSymbolExpr(1, symbolic_expr_context);
+    *indices_map = IndexingMap{
+        SymbolicMap::Get(symbolic_expr_context, kGpuGridDims, /*num_symbols=*/2,
+                         {slice_id, index_dim}),
+        grid_vars,
+        {IndexingMap::Variable{{0, num_iters - 1}, "update_iter"},
+         IndexingMap::Variable{{0, description_.index_vector_length - 1},
+                               "index_dim"}},
+        /*rt_vars=*/{}, constraints};
+    indices_map->Simplify();
+  }
+
+  if (updates_map) {
+    auto in_slice_idx = linear_update_idx % num_elements_per_slice;
+    SmallVector<SymbolicExpr> updates_indexing = {slice_id};
+    updates_indexing.append(
+        DelinearizeInBoundsIndex(in_slice_idx, description_.slice_shape));
+    *updates_map = IndexingMap{
+        SymbolicMap::Get(symbolic_expr_context, kGpuGridDims, /*num_symbols=*/1,
+                         updates_indexing),
+        grid_vars,
+        {IndexingMap::Variable{{0, num_iters - 1}, "update_iter"}},
+        /*rt_vars=*/{}, constraints};
+    updates_map->Simplify();
+  }
+}
+
+absl::Status ScatterWithSharedMemory::EmitEntryFunctionImpl(
+    ImplicitLocOpBuilder& b, const EmitterHelper& helper,
+    const IndexingMap& updates_map, const IndexingMap& indices_map,
+    ValueRange thread_and_block_ids, ValueRange output_tensors) const {
+  CHECK_EQ(output_tensors.size(), 1) << "Variadic scatter is not supported.";
+
+  const int64_t block_size = num_warps_ * warp_size_;
+  const int64_t num_output_elements = Product(description_.output_shape);
+  const int64_t output_rank = description_.output_shape.size();
+  const int64_t total_shared_elements = num_output_elements * num_copies_;
+  const bool per_thread_copy = (num_copies_ == block_size);
+  auto scatter_indices_to_operand_dims =
+      description_.scatter->scatter_dimension_numbers()
+          .scatter_dims_to_operand_dims();
+
+  if (VLOG_IS_ON(5)) {
+    llvm::errs() << "Settings for ScatterWithSharedMemory: \n"
+                 << "num_warps: " << num_warps_ << "\n"
+                 << "num_blocks: " << num_blocks_ << "\n"
+                 << "num_copies: " << num_copies_ << "\n"
+                 << "num_output_elements: " << num_output_elements << "\n";
+  }
+
+  mlir::Type elem_type =
+      emitters::PrimitiveTypeToMlirType(description_.elem_type, b);
+  auto shared_type = mlir::RankedTensorType::get(
+      {num_output_elements, num_copies_}, elem_type);
+  Value shared = AllocateSharedOp::create(b, shared_type);
+
+  Value thread_x = thread_and_block_ids[0];
+  Value identity = EmitAddIdentity(b, description_.elem_type, elem_type);
+  Value c0 = arith::ConstantIndexOp::create(b, 0);
+  Value c1 = arith::ConstantIndexOp::create(b, 1);
+  Value c_block_size = arith::ConstantIndexOp::create(b, block_size);
+  Value c_num_copies = arith::ConstantIndexOp::create(b, num_copies_);
+  Value c_total_shared =
+      arith::ConstantIndexOp::create(b, total_shared_elements);
+  Value c_num_outputs = arith::ConstantIndexOp::create(b, num_output_elements);
+
+  // Phase 1: Initialize shared memory accumulators to the additive identity.
+  auto init_loop = scf::ForOp::create(
+      b, thread_x, c_total_shared, c_block_size, ValueRange{shared},
+      [&](OpBuilder& loop_b, Location loc, Value idx, ValueRange iter_args) {
+        ImplicitLocOpBuilder ib(loc, loop_b);
+        Value out_idx = arith::DivUIOp::create(ib, idx, c_num_copies);
+        Value copy_idx = arith::RemUIOp::create(ib, idx, c_num_copies);
+        Value updated = tensor::InsertOp::create(
+            ib, identity, iter_args[0], ValueRange{out_idx, copy_idx});
+        scf::YieldOp::create(ib, updated);
+      });
+  shared = SyncThreadsOp::create(b, TypeRange{shared_type},
+                                 ValueRange{init_loop.getResult(0)})
+               .getResult(0);
+
+  Value thread_copy_id =
+      per_thread_copy ? thread_x
+                      : (num_copies_ == 1
+                             ? c0
+                             : arith::RemUIOp::create(b, thread_x, c_num_copies)
+                                   .getResult());
+
+  // Phase 2: Accumulate updates into shared memory via coalesced grid-stride.
+  Value accumulated =
+      EmitXlaLoopOp(
+          b, thread_and_block_ids, {shared}, updates_map,
+          [&](ImplicitLocOpBuilder& loop_b, ValueRange symbol_values,
+              ValueRange map_results,
+              ValueRange iter_shared) -> SmallVector<Value> {
+            Value slice_id = map_results[0];
+            SmallVector<Value, 4> update_offsets =
+                helper.ExtractOffsets(loop_b, slice_id);
+            update_offsets = PadWithZeros(update_offsets, output_rank,
+                                          scatter_indices_to_operand_dims,
+                                          loop_b);
+            Value in_bounds =
+                EmitBoundsCheck(loop_b, description_.slice_shape,
+                                description_.output_shape, update_offsets);
+            return EmitUpdateIf(
+                loop_b, in_bounds, iter_shared,
+                [&](ImplicitLocOpBuilder& if_b) -> SmallVector<Value> {
+                  Value update_elem =
+                      helper.GetUpdateElement(if_b, map_results);
+                  Value linear_out_idx = arith::ConstantIndexOp::create(if_b, 0);
+                  for (int64_t d = 0; d < output_rank; ++d) {
+                    Value coord = arith::AddIOp::create(if_b, map_results[d + 1],
+                                                        update_offsets[d]);
+                    if (d > 0) {
+                      linear_out_idx = arith::MulIOp::create(
+                          if_b, linear_out_idx,
+                          arith::ConstantIndexOp::create(
+                              if_b, description_.output_shape[d]));
+                    }
+                    linear_out_idx =
+                        arith::AddIOp::create(if_b, linear_out_idx, coord);
+                  }
+                  if (per_thread_copy) {
+                    Value cur = tensor::ExtractOp::create(
+                        if_b, iter_shared[0],
+                        ValueRange{linear_out_idx, thread_copy_id});
+                    Value reduced = emitters::InlineBlock(
+                        if_b, helper.GetReducer().getBody().front(),
+                        {cur, update_elem})[0];
+                    return {tensor::InsertOp::create(
+                        if_b, reduced, iter_shared[0],
+                        ValueRange{linear_out_idx, thread_copy_id})};
+                  }
+                  return {emitters::EmitScatterAtomicUpdate(
+                      if_b, description_.scatter->called_computations()[0],
+                      helper.GetReducer(), update_elem, iter_shared[0],
+                      ValueRange{linear_out_idx, thread_copy_id})};
+                });
+          })[0];
+
+  shared = SyncThreadsOp::create(b, TypeRange{shared_type},
+                                 ValueRange{accumulated})
+               .getResult(0);
+
+  // Phase 3: Reduce per-copy accumulators and flush once per output element.
+  auto flush_loop = scf::ForOp::create(
+      b, thread_x, c_num_outputs, c_block_size, ValueRange{output_tensors[0]},
+      [&](OpBuilder& loop_b, Location loc, Value out_idx,
+          ValueRange iter_args) {
+        ImplicitLocOpBuilder ib(loc, loop_b);
+        auto reduce_loop = scf::ForOp::create(
+            ib, c0, c_num_copies, c1, ValueRange{identity},
+            [&](OpBuilder& inner_b, Location inner_loc, Value copy_idx,
+                ValueRange acc_args) {
+              ImplicitLocOpBuilder iib(inner_loc, inner_b);
+              Value elem = tensor::ExtractOp::create(
+                  iib, shared, ValueRange{out_idx, copy_idx});
+              Value sum = emitters::InlineBlock(
+                  iib, helper.GetReducer().getBody().front(),
+                  {acc_args[0], elem})[0];
+              scf::YieldOp::create(iib, sum);
+            });
+        Value block_sum = reduce_loop.getResult(0);
+        Value is_non_identity = EmitIsNotIdentity(ib, block_sum, identity);
+        Value updated_out = EmitUpdateIf(
+            ib, is_non_identity, iter_args,
+            [&](ImplicitLocOpBuilder& if_b) -> SmallVector<Value> {
+              SmallVector<Value> output_indices(output_rank);
+              Value rem = out_idx;
+              for (int64_t d = output_rank - 1; d >= 0; --d) {
+                if (d == 0) {
+                  output_indices[d] = rem;
+                } else {
+                  Value dim = arith::ConstantIndexOp::create(
+                      if_b, description_.output_shape[d]);
+                  output_indices[d] = arith::RemUIOp::create(if_b, rem, dim);
+                  rem = arith::DivUIOp::create(if_b, rem, dim);
+                }
+              }
+              return helper.EmitScatterComputation(if_b, output_indices,
+                                                   {block_sum}, iter_args);
+            })[0];
+        scf::YieldOp::create(ib, updated_out);
+      });
+
+  ReturnOp::create(b, flush_loop.getResult(0));
+  return absl::OkStatus();
+}
+
 ScatterDescription GetScatterDescription(const HloFusionAnalysis& analysis) {
   auto* hero = &analysis.fusion_hero(0).instruction();
   CHECK_NE(hero, nullptr);
@@ -992,6 +1281,52 @@ std::unique_ptr<ScatterFusion> CreateScatterFusion(
       num_elements_per_slice, max_vectorized_elements, warp_size);
   int64_t max_active_warps =
       kNumWarpsPerBlock * analysis.device_info().core_count();
+  int64_t num_possible_valid_indices = GetNumPossibleValidIndices(
+      description.slice_shape, description.output_shape,
+      description.index_vector_length);
+
+  // When scattering many additive updates into a small output tensor, privatize
+  // the output into block-local shared memory to avoid L2 same-address atomic
+  // serialization.
+  int64_t num_output_elements = Product(description.output_shape);
+  int64_t elem_bytes = CeilOfRatio<int64_t>(elem_type_bits, 8);
+  int64_t output_bytes = num_output_elements * elem_bytes;
+  int64_t max_shared_bytes = std::min<int64_t>(
+      16 * 1024, analysis.device_info().shared_memory_per_block() / 2);
+  if (description.scatter->scatter_operand_count() == 1 &&
+      !description.scatter->unique_indices() &&
+      output_bytes > 0 && output_bytes <= max_shared_bytes &&
+      SupportsSharedMemoryAtomicAdd(description.elem_type,
+                                    analysis.device_info()) &&
+      IsSimpleAddComputation(
+          description.scatter->called_computations().front())) {
+    constexpr int64_t kTargetBlockSize = 256;
+    int64_t shmem_warps = CeilOfRatio(kTargetBlockSize, warp_size);
+    int64_t block_size = shmem_warps * warp_size;
+    int64_t num_update_elements = num_slices * num_elements_per_slice;
+    int64_t max_blocks =
+        std::max<int64_t>(1, analysis.device_info().core_count() * 4);
+    int64_t num_blocks = std::clamp<int64_t>(
+        CeilOfRatio(num_update_elements, block_size * 8), int64_t{1},
+        max_blocks);
+    bool prefer_over_sorted =
+        !description.scatter->indices_are_sorted() ||
+        num_elements_per_slice < warp_size ||
+        CeilOfRatio(num_slices,
+                    std::max(max_active_warps, num_possible_valid_indices)) >=
+            64;
+    if (prefer_over_sorted && num_slices >= 256 &&
+        num_slices >= 4 * num_possible_valid_indices &&
+        num_update_elements >= num_blocks * num_output_elements * 8) {
+      int64_t num_copies = std::min<int64_t>(
+          block_size,
+          absl::bit_floor(
+              static_cast<uint64_t>(max_shared_bytes / output_bytes)));
+      num_copies = std::max<int64_t>(1, num_copies);
+      return std::make_unique<ScatterWithSharedMemory>(
+          analysis, description, num_blocks, shmem_warps, num_copies);
+    }
+  }
 
   // If indices are sorted and not unique, we can use the distributed indices
   // implementation to accumulate the updates before writing them to the output
@@ -1006,11 +1341,7 @@ std::unique_ptr<ScatterFusion> CreateScatterFusion(
     // indices. If we do not have multiple updates per warp, there is no reason
     // to use this algorithm.
     num_indices_per_warp = CeilOfRatio(
-        num_slices,
-        std::max(max_active_warps,
-                 GetNumPossibleValidIndices(description.slice_shape,
-                                            description.output_shape,
-                                            description.index_vector_length)));
+        num_slices, std::max(max_active_warps, num_possible_valid_indices));
 
     // If the index_vector_length is 1, we can vectorize the indices read.
     int64_t index_elem_type_bits = primitive_util::BitWidth(
