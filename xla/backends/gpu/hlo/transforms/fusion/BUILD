@@ -508,6 +508,7 @@ cc_library(
     deps = [
         "//xla:debug_options_flags",
         "//xla:shape_util",
+        "//xla/backends/gpu/core:launch_dimensions",
         "//xla/backends/gpu/hlo/analysis:alias_info",
         "//xla/backends/gpu/hlo/analysis:gpu_fusible",
         "//xla/backends/gpu/hlo/analysis:hlo_fusion_analysis",
@@ -534,6 +535,7 @@ cc_library(
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:str_format",
+        "@com_google_absl//absl/time",
         "@com_google_absl//absl/types:span",
     ],
 )

@@ -21,6 +21,7 @@ limitations under the License.
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <string>
 #include <vector>
 
 #include "absl/algorithm/container.h"
@@ -2797,6 +2798,144 @@ TEST_F(MultiOutputFusionTest, DoNotMultiOutputFuseNestedScan) {
     })")));
   ASSERT_OK_AND_ASSIGN(bool changed, mof_.Run(module.get()));
   EXPECT_FALSE(changed);
+}
+
+TEST_F(MultiOutputFusionTest,
+       NoSiblingFusionOfSmallRowReductionAndExpensiveElementwise) {
+  // Reproducer for #56469: a small row reduction f32[4,1000] -> f32[4] launches
+  // on a tiny grid (1 block x 256 threads), while its sibling elementwise chain
+  // of sqrt/divide runs on 32 blocks x 128 threads. Sibling-fusing them forces
+  // the expensive elementwise chain onto the reduction's tiny grid.
+  auto make_hlo = [](int batch, int steps) {
+    std::string body = absl::Substitute(R"(
+    fused_elementwise {
+      x = f32[$0,1000]{1,0} parameter(0)
+      c1 = f32[] constant(1)
+      b1 = f32[$0,1000]{1,0} broadcast(c1), dimensions={}
+      c02 = f32[] constant(0.2)
+      b02 = f32[$0,1000]{1,0} broadcast(c02), dimensions={}
+      c01 = f32[] constant(0.1)
+      b01 = f32[$0,1000]{1,0} broadcast(c01), dimensions={}
+      y.0 = f32[$0,1000]{1,0} add(x, b1)
+)",
+                                        batch);
+    for (int i = 0; i < steps; ++i) {
+      absl::StrAppend(
+          &body,
+          absl::Substitute(
+              "      sq.$0 = f32[$3,1000]{1,0} multiply(y.$0, y.$0)\n"
+              "      m1.$0 = f32[$3,1000]{1,0} multiply(b02, sq.$0)\n"
+              "      a1.$0 = f32[$3,1000]{1,0} add(b1, m1.$0)\n"
+              "      sr.$0 = f32[$3,1000]{1,0} sqrt(a1.$0)\n"
+              "      m2.$0 = f32[$3,1000]{1,0} multiply(b01, y.$0)\n"
+              "      a2.$0 = f32[$3,1000]{1,0} add(b1, m2.$0)\n"
+              "      dv.$0 = f32[$3,1000]{1,0} divide(sr.$0, a2.$0)\n"
+              "      $2y.$1 = f32[$3,1000]{1,0} add(dv.$0, x)\n",
+              i, i + 1, (i + 1 == steps) ? "ROOT " : "", batch));
+    }
+    absl::StrAppend(&body, "    }\n");
+    return absl::StrCat(
+        kModulePrefix, body,
+        absl::Substitute(R"(
+    fused_reduce {
+      p0.1 = f32[$0,1000]{1,0} parameter(0)
+      const.1 = f32[] constant(0)
+      ROOT reduce = f32[$0]{0} reduce(p0.1, const.1), dimensions={1}, to_apply=scalar_add_computation
+    }
+
+    ENTRY entry {
+      p0 = f32[$0,1000]{1,0} parameter(0)
+      reduce_fusion = f32[$0]{0} fusion(p0), kind=kInput, calls=fused_reduce
+      elementwise_fusion = f32[$0,1000]{1,0} fusion(p0), kind=kLoop, calls=fused_elementwise
+      ROOT root = (f32[$0]{0}, f32[$0,1000]{1,0}) tuple(reduce_fusion, elementwise_fusion)
+    })",
+                         batch));
+  };
+
+  std::string hlo = make_hlo(/*batch=*/4, /*steps=*/30);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(hlo));
+  EXPECT_THAT(mof_.Run(module.get()), IsOkAndHolds(false));
+
+  // Also verify on H100 where core_count=132 >> elementwise num_blocks=32,
+  // and for batched (64, 1000) where row reduction uses 16 blocks vs 500.
+  se::DeviceDescription h100 = TestGpuDeviceInfo::H100SXMDeviceInfo();
+  GpuAliasInfo h100_alias_info(h100);
+  MultiOutputFusion h100_mof(h100, &h100_alias_info,
+                             HloCostAnalysis::DefaultShapeSize);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> h100_module,
+                       ParseAndReturnVerifiedModule(hlo));
+  EXPECT_THAT(h100_mof.Run(h100_module.get()), IsOkAndHolds(false));
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<HloModule> h100_batched_module,
+      ParseAndReturnVerifiedModule(make_hlo(/*batch=*/64, /*steps=*/30)));
+  EXPECT_THAT(h100_mof.Run(h100_batched_module.get()), IsOkAndHolds(false));
+}
+
+TEST_F(MultiOutputFusionTest,
+       NoProducerConsumerFusionOfExpensiveElementwiseIntoSmallRowReduction) {
+  std::string body = R"(
+    fused_elementwise {
+      x = f32[4,1000]{1,0} parameter(0)
+      c1 = f32[] constant(1)
+      b1 = f32[4,1000]{1,0} broadcast(c1), dimensions={}
+      y.0 = f32[4,1000]{1,0} add(x, b1)
+)";
+  constexpr int kSteps = 30;
+  for (int i = 0; i < kSteps; ++i) {
+    absl::StrAppend(
+        &body,
+        absl::Substitute(
+            "      sr.$0 = f32[4,1000]{1,0} sqrt(y.$0)\n"
+            "      dv.$0 = f32[4,1000]{1,0} divide(sr.$0, y.$0)\n"
+            "      $2y.$1 = f32[4,1000]{1,0} add(dv.$0, x)\n",
+            i, i + 1, (i + 1 == kSteps) ? "ROOT " : ""));
+  }
+  absl::StrAppend(&body, "    }\n");
+
+  std::string hlo = absl::StrCat(kModulePrefix, body, R"(
+    fused_reduce {
+      p0.1 = f32[4,1000]{1,0} parameter(0)
+      const.1 = f32[] constant(0)
+      ROOT reduce = f32[4]{0} reduce(p0.1, const.1), dimensions={1}, to_apply=scalar_add_computation
+    }
+
+    ENTRY entry {
+      p0 = f32[4,1000]{1,0} parameter(0)
+      elementwise_fusion = f32[4,1000]{1,0} fusion(p0), kind=kLoop, calls=fused_elementwise
+      reduce_fusion = f32[4]{0} fusion(elementwise_fusion), kind=kInput, calls=fused_reduce
+      ROOT root = (f32[4,1000]{1,0}, f32[4]{0}) tuple(elementwise_fusion, reduce_fusion)
+    })");
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(hlo));
+  EXPECT_THAT(mof_.Run(module.get()), IsOkAndHolds(false));
+}
+
+TEST_F(MultiOutputFusionTest,
+       SiblingFusionOfSmallRowReductionAndCheapElementwiseStillFuses) {
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<HloModule> module,
+      ParseAndReturnVerifiedModule(absl::StrCat(kModulePrefix, R"(
+    fused_reduce {
+      p0.1 = f32[4,1000]{1,0} parameter(0)
+      const.1 = f32[] constant(0)
+      ROOT reduce = f32[4]{0} reduce(p0.1, const.1), dimensions={1}, to_apply=scalar_add_computation
+    }
+
+    fused_elementwise {
+      p0.2 = f32[4,1000]{1,0} parameter(0)
+      ROOT mul = f32[4,1000]{1,0} multiply(p0.2, p0.2)
+    }
+
+    ENTRY entry {
+      p0 = f32[4,1000]{1,0} parameter(0)
+      reduce_fusion = f32[4]{0} fusion(p0), kind=kInput, calls=fused_reduce
+      elementwise_fusion = f32[4,1000]{1,0} fusion(p0), kind=kLoop, calls=fused_elementwise
+      ROOT root = (f32[4]{0}, f32[4,1000]{1,0}) tuple(reduce_fusion, elementwise_fusion)
+    })")));
+  EXPECT_THAT(mof_.Run(module.get()), IsOkAndHolds(true));
 }
 
 }  // namespace gpu

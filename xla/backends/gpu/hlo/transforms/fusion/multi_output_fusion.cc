@@ -32,7 +32,9 @@ limitations under the License.
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
+#include "absl/time/time.h"
 #include "absl/types/span.h"
+#include "xla/backends/gpu/core/launch_dimensions.h"
 #include "xla/backends/gpu/hlo/analysis/alias_info.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/fusion_analysis_cache.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/gpu_hlo_cost_analysis.h"
@@ -310,16 +312,18 @@ bool IsSiblingFusionCandidate(const HloInstruction* instr,
                          HloPredicateIsOp<HloOpcode::kGetTupleElement>));
 }
 
-// A column reduction emitted in one pass gets a grid sized for its output,
-// often far fewer blocks than cores. Merging a sibling that is not a reduction
-// runs the sibling on that grid too, which is slower than two kernels, unless
-// the sibling is too small to fill the GPU on its own either. Grids that fill
-// every core still merge well.
-FusionDecision ColumnReductionDoesNotStarveSibling(
+// A reduction emitted in one pass gets a grid sized for its reduction group,
+// often far fewer blocks or threads than an elementwise sibling would launch
+// on its own. Merging a sibling that is not a reduction runs the sibling on
+// that same grid (a single blockIdx.z slice), which can be much slower than
+// two kernels if the reduction starves the sibling's parallelism.
+FusionDecision ReductionDoesNotStarveSibling(
     const HloInstruction& sibling_consumer_1,
     const HloInstruction& sibling_consumer_2,
     const se::DeviceDescription& device_info,
-    HloFusionAnalysisCache* fusion_analysis_cache) {
+    HloFusionAnalysisCache* fusion_analysis_cache,
+    GpuPerformanceModel& gpu_performance_model,
+    GpuHloCostAnalysis* cost_analysis) {
   const HloInstruction* reduction = &sibling_consumer_1;
   const HloInstruction* other = &sibling_consumer_2;
   if (fusion_analysis_cache->Get(*reduction).FindHeroReduction() == nullptr) {
@@ -337,26 +341,70 @@ FusionDecision ColumnReductionDoesNotStarveSibling(
   // TreeReductionRewriter has already split reductions that are not race
   // free. This guard only keeps unsplit input, e.g. in tests, away from the
   // emitter query.
-  if (reduction_dimensions.is_row_reduction ||
-      !ReductionIsRaceFree(reduction_dimensions, device_info)) {
+  if (!ReductionIsRaceFree(reduction_dimensions, device_info)) {
     return FusionDecision::Allow();
   }
   // The sibling joins a single reduction group, so only one blockIdx.z slice
   // of the grid runs it.
-  const se::BlockDim reduction_grid =
+  const LaunchDimensions reduction_launch_dims =
       GpuPerformanceModelBase::EstimateFusionLaunchDimensions(
-          reduction_analysis)
-          .block_counts();
+          reduction_analysis);
+  const se::BlockDim reduction_grid = reduction_launch_dims.block_counts();
   const int64_t num_blocks = reduction_grid.x * reduction_grid.y;
-  const int64_t other_num_blocks =
+  const LaunchDimensions other_launch_dims =
       GpuPerformanceModelBase::EstimateFusionLaunchDimensions(
-          fusion_analysis_cache->Get(*other))
-          .num_blocks();
-  if (num_blocks < device_info.core_count() &&
+          fusion_analysis_cache->Get(*other));
+  const int64_t other_num_blocks = other_launch_dims.num_blocks();
+
+  // For column reductions, even memory-bound siblings suffer from low block
+  // occupancy when the column reduction does not fill the device.
+  if (!reduction_dimensions.is_row_reduction &&
+      num_blocks < device_info.core_count() &&
       other_num_blocks >= device_info.core_count()) {
     return FusionDecision::Forbid(absl::StrCat(
         "column reduction ", reduction->name(), " runs on ", num_blocks,
         " blocks, too few for sibling ", other->name()));
+  }
+
+  // For both row and column reductions, check whether running `other` on the
+  // reduction's narrower launch grid makes its compute alone slower than
+  // running the two kernels unfused.
+  int64_t reduction_flops_per_ns =
+      GpuPerformanceModelBase::CalculateEffectiveFlopsPerNs(
+          device_info, num_blocks,
+          reduction_launch_dims.num_threads_per_block());
+  int64_t other_flops_per_ns =
+      GpuPerformanceModelBase::CalculateEffectiveFlopsPerNs(
+          device_info, other_num_blocks,
+          other_launch_dims.num_threads_per_block());
+  if (reduction_flops_per_ns < other_flops_per_ns) {
+    EstimateRunTimeData reduction_runtime =
+        gpu_performance_model.EstimateRunTimeForInstruction(reduction,
+                                                            cost_analysis);
+    EstimateRunTimeData other_runtime =
+        gpu_performance_model.EstimateRunTimeForInstruction(other,
+                                                            cost_analysis);
+    absl::Duration other_compute_on_reduction_grid =
+        GpuPerformanceModelBase::ComputeTime(
+            device_info, other_runtime.flops, num_blocks,
+            reduction_launch_dims.num_threads_per_block());
+    // Lower bound on fused execution time: even ignoring read traffic and any
+    // non-overlapping reduction compute, the fused kernel must run `other`'s
+    // flops on the reduction's single-group grid and write both outputs.
+    absl::Duration fused_lower_bound =
+        GpuPerformanceModelBase::kKernelLaunchOverhead +
+        GpuPerformanceModelBase::CombineComputeAndMemoryAccessTime(
+            other_compute_on_reduction_grid,
+            reduction_runtime.write_time + other_runtime.write_time);
+    absl::Duration time_unfused =
+        2 * GpuPerformanceModelBase::kKernelLaunchOverhead +
+        reduction_runtime.exec_time + other_runtime.exec_time;
+    if (fused_lower_bound > time_unfused) {
+      return FusionDecision::Forbid(absl::StrCat(
+          "reduction ", reduction->name(), " runs on ", num_blocks, "x",
+          reduction_launch_dims.num_threads_per_block(),
+          " threads, slowing down compute-heavy sibling ", other->name()));
+    }
   }
   return FusionDecision::Allow();
 }
@@ -367,6 +415,8 @@ FusionDecision CanFuseSiblings(const HloInstruction& sibling_consumer_1,
                                bool siblings_are_connected,
                                FusionInfoCache* fusion_info_cache,
                                HloFusionAnalysisCache* fusion_analysis_cache,
+                               GpuPerformanceModel& gpu_performance_model,
+                               GpuHloCostAnalysis* cost_analysis,
                                const se::DeviceDescription& device_info) {
   if (siblings_are_connected) {
     return FusionDecision::Forbid(
@@ -390,9 +440,9 @@ FusionDecision CanFuseSiblings(const HloInstruction& sibling_consumer_1,
   RETURN_IF_NOT_FUSIBLE(LegalToFuse(sibling_consumer_1, sibling_consumer_2,
                                     device_info, fusion_info_cache));
   // Builds a fusion emitter, so it only runs for pairs that are legal to fuse.
-  RETURN_IF_NOT_FUSIBLE(ColumnReductionDoesNotStarveSibling(
+  RETURN_IF_NOT_FUSIBLE(ReductionDoesNotStarveSibling(
       sibling_consumer_1, sibling_consumer_2, device_info,
-      fusion_analysis_cache));
+      fusion_analysis_cache, gpu_performance_model, cost_analysis));
   return FusionDecision::Allow();
 }
 
@@ -408,6 +458,7 @@ bool MultiOutputFusion::FuseSiblings(
         invalidate_caches_callback,
     FusionInfoCache* fusion_info_cache,
     HloFusionAnalysisCache* fusion_analysis_cache,
+    GpuPerformanceModel& gpu_performance_model,
     GpuHloCostAnalysis* cost_analysis) {
   const HloComputation* computation = parent->parent();
   const HloModule* module = computation->parent();
@@ -450,7 +501,8 @@ bool MultiOutputFusion::FuseSiblings(
 
       if (auto fusible = CanFuseSiblings(
               **i, **j, *parent, connected.contains(*j), fusion_info_cache,
-              fusion_analysis_cache, device_info_);
+              fusion_analysis_cache, gpu_performance_model, cost_analysis,
+              device_info_);
           !fusible) {
         // We pick `j` arbitrarily as a consumer.
         if (dump_fusion) {
@@ -548,7 +600,7 @@ absl::StatusOr<bool> MultiOutputFusion::DoMultiOutputFusion() {
                        fusion_info_cache.Invalidate(instr);
                      },
                      &fusion_info_cache, &fusion_analysis_cache,
-                     &cost_analysis)) {
+                     gpu_performance_model, &cost_analysis)) {
       changed = true;
     }
     // Second, perform producer-consumer multi-output fusion. This order will
