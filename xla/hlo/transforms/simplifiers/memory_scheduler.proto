@@ -15,5 +15,6 @@ message MemorySchedulerProto {
     BACKTRACKING = 7;
     BRUTE_FORCE = 8;
     LOCAL_ORDER = 9;
+    REVERSE_LIST = 10;
   }
 }

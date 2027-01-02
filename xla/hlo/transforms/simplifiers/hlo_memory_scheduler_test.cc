@@ -606,22 +606,25 @@ ENTRY root {
   ASSERT_OK(metadata.status());
   metadata.value()->custom_metadata().UnpackTo(&metrics);
 
-  EXPECT_EQ(metrics.schedulers_size(), 3);
+  EXPECT_EQ(metrics.schedulers_size(), 4);
 
   auto list_metrics = metrics.schedulers(0);
   auto dfs_metrics = metrics.schedulers(1);
   auto post_order_metrics = metrics.schedulers(2);
+  auto reverse_list_metrics = metrics.schedulers(3);
 
   EXPECT_GT(list_metrics.peak_memory(), 0);
   EXPECT_GT(dfs_metrics.peak_memory(), 0);
   EXPECT_GT(post_order_metrics.peak_memory(), 0);
+  EXPECT_GT(reverse_list_metrics.peak_memory(), 0);
 
   EXPECT_TRUE(list_metrics.valid_schedule());
   EXPECT_TRUE(dfs_metrics.valid_schedule());
   EXPECT_TRUE(post_order_metrics.valid_schedule());
+  EXPECT_TRUE(reverse_list_metrics.valid_schedule());
 
   EXPECT_GE(metrics.selected_scheduler_idx(), 0);
-  EXPECT_LE(metrics.selected_scheduler_idx(), 2);
+  EXPECT_LE(metrics.selected_scheduler_idx(), 3);
 }
 
 TEST_F(HloSchedulingTest, HostSendDoneSchedule) {
@@ -959,6 +962,175 @@ ENTRY entry {
   EXPECT_EQ(InstructionNames(schedule.sequence(computation)),
             InstructionNames(
                 ReferenceListSchedule(computation, *alias_analysis, size_fn)));
+}
+
+TEST_F(HloSchedulingTest, DefaultSchedulerAvoidsDeferringWeightGradients) {
+  // Models the backward pass of an 8-layer dense ReLU stack when cuBLAS
+  // computes weight gradients from a separate ReLU activation (issue #56210).
+  // Each activation/gradient tensor is 4 MiB (`f32[16384, 64]`), while each
+  // weight and weight gradient is small (`f32[64, 64]` = 16 KiB). Forward list,
+  // DFS, and post-order scheduling defer the separate ReLU (which allocates
+  // 4 MiB before the weight gradient frees 8 MiB), holding upstream gradients
+  // across all layers and nearly doubling peak memory.
+  constexpr int kLayers = 8;
+  std::string hlo = "HloModule dense_relu_backward\n\nENTRY main {\n";
+  absl::StrAppend(&hlo, "  x = f32[16384,64] parameter(0)\n");
+  for (int i = 0; i < kLayers; ++i) {
+    absl::StrAppendFormat(&hlo, "  w%d = f32[64,64] parameter(%d)\n", i,
+                          i + 1);
+  }
+  // Forward activations a0..a7 (4 MiB each, plus a 128 KiB workspace tuple
+  // matching cuBLAS GEMM custom-calls in #56210).
+  for (int i = 0; i < kLayers; ++i) {
+    std::string in = (i == 0) ? "x" : absl::StrCat("a", i - 1);
+    absl::StrAppendFormat(
+        &hlo,
+        "  a_call%d = (f32[16384,64], s8[131072]) custom-call(%s, w%d), "
+        "custom_call_target=\"__cublas$gemm\"\n"
+        "  a%d = f32[16384,64] get-tuple-element(a_call%d), index=0\n",
+        i, in, i, i, i);
+  }
+  // Backward gradients g7..g0 (4 MiB each) and dx6..dx0 (4 MiB + 128 KiB
+  // workspace each).
+  for (int i = kLayers - 1; i >= 0; --i) {
+    if (i == kLayers - 1) {
+      absl::StrAppendFormat(&hlo, "  g%d = f32[16384,64] tanh(a%d)\n", i, i);
+    } else {
+      absl::StrAppendFormat(&hlo, "  g%d = f32[16384,64] multiply(a%d, dx%d)\n",
+                            i, i, i);
+    }
+    if (i > 0) {
+      absl::StrAppendFormat(
+          &hlo,
+          "  dx_call%d = (f32[16384,64], s8[131072]) custom-call(g%d, w%d), "
+          "custom_call_target=\"__cublas$gemm\"\n"
+          "  dx%d = f32[16384,64] get-tuple-element(dx_call%d), index=0\n",
+          i - 1, i, i, i - 1, i - 1);
+    }
+  }
+  // Weight gradients: each reads a separate 4 MiB elementwise activation and
+  // g_i, producing a 16 KiB gradient.
+  std::vector<std::string> dws;
+  for (int i = 0; i < kLayers; ++i) {
+    std::string act;
+    if (i == 0) {
+      act = "x";
+    } else {
+      absl::StrAppendFormat(&hlo, "  relu%d = f32[16384,64] abs(a%d)\n", i - 1,
+                            i - 1);
+      act = absl::StrCat("relu", i - 1);
+    }
+    absl::StrAppendFormat(
+        &hlo,
+        "  dw%d = f32[64,64] dot(%s, g%d), lhs_contracting_dims={0}, "
+        "rhs_contracting_dims={0}\n",
+        i, act, i);
+    dws.push_back(absl::StrCat("dw", i));
+  }
+  std::vector<std::string> dw_shapes(kLayers, "f32[64,64]");
+  absl::StrAppend(&hlo, "  ROOT out = (", absl::StrJoin(dw_shapes, ", "),
+                  ") tuple(", absl::StrJoin(dws, ", "), ")\n}\n");
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(hlo));
+  BufferValue::SizeFunction size_fn = [](const BufferValue& buffer) {
+    return ShapeUtil::ByteSizeOf(buffer.shape(), /*pointer_size=*/8);
+  };
+
+  int64_t list_peak = 0;
+  ASSERT_OK(ScheduleModule(module.get(),
+                           ListMemoryScheduler(&alias_info_, &size_fn),
+                           /*execution_threads=*/{}, &list_peak)
+                .status());
+  int64_t dfs_peak = 0;
+  ASSERT_OK(ScheduleModule(module.get(),
+                           DFSMemoryScheduler(&alias_info_, &size_fn),
+                           /*execution_threads=*/{}, &dfs_peak)
+                .status());
+  int64_t post_order_peak = 0;
+  ASSERT_OK(ScheduleModule(module.get(),
+                           PostOrderScheduler(&alias_info_, &size_fn),
+                           /*execution_threads=*/{}, &post_order_peak)
+                .status());
+  int64_t reverse_list_peak = 0;
+  ASSERT_OK_AND_ASSIGN(
+      HloSchedule reverse_schedule,
+      ScheduleModule(module.get(),
+                     ReverseListMemoryScheduler(&alias_info_, &size_fn),
+                     /*execution_threads=*/{}, &reverse_list_peak));
+  ASSERT_OK(reverse_schedule.Verify());
+
+  int64_t default_peak = 0;
+  ASSERT_OK_AND_ASSIGN(
+      HloSchedule default_schedule,
+      ScheduleModule(module.get(),
+                     DefaultMemoryScheduler(&alias_info_, &size_fn),
+                     /*execution_threads=*/{}, &default_peak));
+  ASSERT_OK(default_schedule.Verify());
+
+  const int64_t existing_best =
+      std::min({list_peak, dfs_peak, post_order_peak});
+  // Parameters (4.125 MiB) + 8 activations (32 MiB) + 2 active backward buffers
+  // (8 MiB) ~= 44.2 MiB, vs >= 64 MiB when weight gradients are deferred.
+  constexpr int64_t kFourMiB = 4LL * 1024 * 1024;
+  EXPECT_GE(existing_best, 16 * kFourMiB)
+      << "list=" << list_peak << " dfs=" << dfs_peak
+      << " post_order=" << post_order_peak;
+  EXPECT_LE(reverse_list_peak, 12 * kFourMiB)
+      << "reverse_list=" << reverse_list_peak
+      << " existing_best=" << existing_best;
+  EXPECT_EQ(default_peak, reverse_list_peak);
+  EXPECT_LT(default_peak, existing_best);
+}
+
+TEST_F(HloSchedulingTest, ReverseListSchedulerRespectsControlAndAliasing) {
+  const char* const hlo_string = R"(
+HloModule reverse_list_control_alias
+
+ENTRY main {
+  p0 = f32[1024] parameter(0)
+  p1 = f32[1024] parameter(1)
+  a = f32[1024] add(p0, p1)
+  b = f32[1024] multiply(a, a)
+  dead = f32[1024] negate(a)
+  t = (f32[1024], f32[1024]) tuple(a, b), control-predecessors={dead}
+  g0 = f32[1024] get-tuple-element(t), index=0
+  g1 = f32[1024] get-tuple-element(t), index=1
+  ROOT out = f32[1024] add(g0, g1)
+}
+)";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(hlo_string));
+  BufferValue::SizeFunction size_fn = [](const BufferValue& buffer) {
+    return ShapeUtil::ByteSizeOf(buffer.shape(), /*pointer_size=*/8);
+  };
+  ASSERT_OK_AND_ASSIGN(
+      HloSchedule schedule,
+      ScheduleModule(module.get(),
+                     ReverseListMemoryScheduler(&alias_info_, &size_fn)));
+  ASSERT_OK(schedule.Verify());
+  HloComputation* entry = module->entry_computation();
+  SequentialHloOrdering ordering(schedule);
+  EXPECT_TRUE(ordering.ExecutesBefore(entry->GetInstructionWithName("dead"),
+                                      entry->GetInstructionWithName("t")));
+}
+
+TEST_P(ListSchedulerStressTest, ReverseListProducesValidSchedule) {
+  const std::string hlo = TupleHeavyWhileBodyHlo(GetParam());
+  SCOPED_TRACE(hlo);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(hlo));
+  BufferValue::SizeFunction size_fn = [](const BufferValue& buffer) {
+    return ShapeUtil::ByteSizeOf(buffer.shape(), /*pointer_size=*/8);
+  };
+  int64_t reverse_peak = 0;
+  ASSERT_OK_AND_ASSIGN(
+      HloSchedule schedule,
+      ScheduleModule(module.get(),
+                     ReverseListMemoryScheduler(&alias_info_, &size_fn),
+                     /*execution_threads=*/{}, &reverse_peak));
+  ASSERT_OK(schedule.Verify());
+  EXPECT_GT(reverse_peak, 0);
 }
 
 }  // namespace

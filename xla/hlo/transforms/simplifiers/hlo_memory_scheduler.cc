@@ -21,7 +21,9 @@ limitations under the License.
 #include <limits>
 #include <map>
 #include <memory>
+#include <optional>
 #include <queue>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -483,6 +485,501 @@ class ListScheduler {
   absl::flat_hash_set<const HloInstruction*> scheduled_instructions_;
 };
 
+// Reverse list scheduler that builds a memory-minimizing schedule from the
+// computation root backwards, then runs a forward pull-early pass that emits
+// ready instructions whenever they strictly free memory.
+//
+// Forward list scheduling greedily defers instructions whose outputs are larger
+// than the buffers they immediately free. In patterns such as backward passes
+// with multi-step weight gradients (where an intermediate activation is first
+// materialized before a small gradient matmul frees both the intermediate and
+// the upstream gradient), forward list scheduling defers the intermediate to
+// the end and holds upstream gradients across all layers. Scheduling from the
+// root backwards places the small gradient first and pulls its intermediate
+// right before it.
+class ReverseListScheduler {
+ public:
+  static absl::StatusOr<HloInstructionSequence> Run(
+      HloComputation* computation, const HloAliasAnalysis& alias_analysis,
+      const BufferValue::SizeFunction* absl_nonnull size_function) {
+    ReverseListScheduler scheduler(computation, alias_analysis, size_function);
+    return scheduler.CreateSchedule();
+  }
+
+  ReverseListScheduler(const ReverseListScheduler&) = delete;
+  ReverseListScheduler& operator=(const ReverseListScheduler&) = delete;
+
+ private:
+  using ValueIndex = int32_t;
+  using UseCount = int32_t;
+  using ReversePriority = std::tuple<int64_t, int64_t, int32_t>;
+  using PullPriority = std::pair<int64_t, int32_t>;
+
+  struct UseRange {
+    int64_t begin = 0;
+    int64_t size = 0;
+    int64_t accounted = 0;
+  };
+
+  ReverseListScheduler(
+      HloComputation* computation, const HloAliasAnalysis& alias_analysis,
+      const BufferValue::SizeFunction* absl_nonnull size_function)
+      : computation_(computation),
+        size_function_(ABSL_DIE_IF_NULL(size_function)) {
+    const HloDataflowAnalysis& dataflow_analysis =
+        alias_analysis.dataflow_analysis();
+    topo_ = computation_->MakeInstructionPostOrder();
+    const int32_t num_insts = static_cast<int32_t>(topo_.size());
+    CHECK_LT(num_insts, std::numeric_limits<UseCount>::max());
+
+    inst_id_.reserve(num_insts);
+    for (int32_t id = 0; id < num_insts; ++id) {
+      inst_id_[topo_[id]] = id;
+    }
+
+    absl::flat_hash_map<const HloValue*, ValueIndex> value_indices;
+    value_indices.reserve(num_insts);
+    std::vector<uint8_t> ignored;
+    auto index_of = [&](const HloValue* value) -> ValueIndex {
+      auto [it, inserted] = value_indices.try_emplace(
+          value, static_cast<ValueIndex>(values_.size()));
+      if (inserted) {
+        CHECK_LE(values_.size(),
+                 static_cast<size_t>(std::numeric_limits<ValueIndex>::max()));
+        values_.push_back(value);
+        const bool is_ignored =
+            ListScheduler::IgnoreInstruction(*value->instruction());
+        ignored.push_back(is_ignored ? 1 : 0);
+        value_sizes_.push_back(is_ignored ? 0 : (*size_function_)(*value));
+      }
+      return it->second;
+    };
+
+    auto finish_range = [&](int64_t begin) -> UseRange {
+      auto range_begin = value_index_pool_.begin() + begin;
+      auto ignored_begin =
+          std::partition(range_begin, value_index_pool_.end(),
+                         [&](ValueIndex index) { return !ignored[index]; });
+      const int64_t size = value_index_pool_.end() - range_begin;
+      const int64_t accounted = ignored_begin - range_begin;
+      return UseRange{begin, size, accounted};
+    };
+
+    absl::flat_hash_map<const HloInstruction*, UseRange> flattened_ranges;
+    flattened_ranges.reserve(num_insts);
+    auto flattened_range = [&](const HloInstruction* inst) -> UseRange {
+      auto [it, inserted] = flattened_ranges.try_emplace(inst);
+      if (inserted) {
+        const HloValueSet value_set =
+            dataflow_analysis.GetFlattenedValueSet(inst);
+        const int64_t begin = value_index_pool_.size();
+        for (const HloValue* value : value_set.values()) {
+          value_index_pool_.push_back(index_of(value));
+        }
+        it->second = finish_range(begin);
+      }
+      return it->second;
+    };
+
+    buffer_uses_.resize(num_insts);
+    std::vector<ValueIndex> union_indices;
+    for (int32_t id = 0; id < num_insts; ++id) {
+      const HloInstruction* instruction = topo_[id];
+      const HloInstruction::InstructionVector& operands =
+          instruction->operands();
+      if (operands.empty()) {
+        buffer_uses_[id] = UseRange();
+        continue;
+      }
+      if (std::all_of(operands.begin(), operands.end(),
+                      [&](const HloInstruction* operand) {
+                        return operand == operands.front();
+                      })) {
+        buffer_uses_[id] = flattened_range(operands.front());
+        continue;
+      }
+      union_indices.clear();
+      for (const HloInstruction* operand : operands) {
+        absl::Span<const ValueIndex> operand_indices =
+            AllUses(flattened_range(operand));
+        union_indices.insert(union_indices.end(), operand_indices.begin(),
+                             operand_indices.end());
+      }
+      std::sort(union_indices.begin(), union_indices.end());
+      union_indices.erase(
+          std::unique(union_indices.begin(), union_indices.end()),
+          union_indices.end());
+      const int64_t begin = value_index_pool_.size();
+      value_index_pool_.insert(value_index_pool_.end(), union_indices.begin(),
+                               union_indices.end());
+      buffer_uses_[id] = finish_range(begin);
+    }
+
+    // Record live-out values before collecting defined values so live-out
+    // indices are initialized in values_.
+    live_out_ = flattened_range(computation_->root_instruction());
+
+    // Precompute total bytes defined and the indices of defined values for each
+    // instruction.
+    bytes_defined_.assign(num_insts, 0);
+    defined_ranges_.resize(num_insts);
+    for (int32_t id = 0; id < num_insts; ++id) {
+      const HloInstruction* instruction = topo_[id];
+      if (ListScheduler::IgnoreInstruction(*instruction)) {
+        continue;
+      }
+      const int64_t begin = defined_value_pool_.size();
+      int64_t bytes_defined = 0;
+      dataflow_analysis.GetInstructionValueSet(instruction)
+          .ForEachElement([&](const ShapeIndex& index,
+                              const HloValueSet& value_set) {
+            if (dataflow_analysis.ValueIsDefinedAt(instruction, index)) {
+              const HloValue& val =
+                  dataflow_analysis.GetValueDefinedAt(instruction, index);
+              ValueIndex val_idx = index_of(&val);
+              defined_value_pool_.push_back(val_idx);
+              bytes_defined += value_sizes_[val_idx];
+            }
+          });
+      defined_ranges_[id] = {
+          begin, static_cast<int64_t>(defined_value_pool_.size()) - begin};
+      bytes_defined_[id] = bytes_defined;
+    }
+
+    // Build reverse index: for each accounted value, which instructions read
+    // it.
+    value_readers_.resize(values_.size());
+    for (int32_t id = 0; id < num_insts; ++id) {
+      for (ValueIndex val : AccountedUses(buffer_uses_[id])) {
+        value_readers_[val].push_back(id);
+      }
+    }
+  }
+
+  absl::Span<const ValueIndex> AllUses(const UseRange& range) const {
+    return absl::MakeConstSpan(value_index_pool_)
+        .subspan(range.begin, range.size);
+  }
+
+  absl::Span<const ValueIndex> AccountedUses(const UseRange& range) const {
+    return absl::MakeConstSpan(value_index_pool_)
+        .subspan(range.begin, range.accounted);
+  }
+
+  absl::Span<const ValueIndex> DefinedValues(int32_t id) const {
+    return absl::MakeConstSpan(defined_value_pool_)
+        .subspan(defined_ranges_[id].first, defined_ranges_[id].second);
+  }
+
+  HloInstructionSequence CreateSchedule() {
+    const int32_t num_insts = static_cast<int32_t>(topo_.size());
+    if (num_insts == 0) {
+      return HloInstructionSequence();
+    }
+
+    // Longest-path forward depth breaks ties in reverse order toward deeper
+    // instructions (closer to the end of forward execution), keeping multi-op
+    // backward chains grouped with their corresponding layer.
+    std::vector<int64_t> forward_depth(num_insts, 0);
+    for (int32_t id = 0; id < num_insts; ++id) {
+      const HloInstruction* inst = topo_[id];
+      int64_t depth = 0;
+      for (const HloInstruction* op : inst->operands()) {
+        depth = std::max(depth, forward_depth[inst_id_.at(op)] + 1);
+      }
+      for (const HloInstruction* pred : inst->control_predecessors()) {
+        depth = std::max(depth, forward_depth[inst_id_.at(pred)] + 1);
+      }
+      forward_depth[id] = depth;
+    }
+
+    // Phase 1: Build reverse topological order minimizing live memory.
+    std::vector<uint8_t> live_after(values_.size(), 0);
+    for (ValueIndex val : AccountedUses(live_out_)) {
+      live_after[val] = 1;
+    }
+
+    std::vector<int32_t> unscheduled_succ_count(num_insts, 0);
+    for (int32_t id = 0; id < num_insts; ++id) {
+      const HloInstruction* inst = topo_[id];
+      for (const HloInstruction* op : inst->unique_operands()) {
+        ++unscheduled_succ_count[inst_id_.at(op)];
+      }
+      for (const HloInstruction* pred : inst->control_predecessors()) {
+        ++unscheduled_succ_count[inst_id_.at(pred)];
+      }
+    }
+
+    std::vector<int64_t> bytes_killed_backward(num_insts, 0);
+    auto get_reverse_priority = [&](int32_t id) -> ReversePriority {
+      const HloInstruction* inst = topo_[id];
+      const HloOpcode opcode = inst->opcode();
+      if (opcode == HloOpcode::kInfeed && !inst->infeed_config().empty()) {
+        return {std::numeric_limits<int64_t>::max(), forward_depth[id], -id};
+      }
+      if (opcode == HloOpcode::kOutfeed && !inst->outfeed_config().empty()) {
+        return {std::numeric_limits<int64_t>::min(), forward_depth[id], -id};
+      }
+      if (ListScheduler::IgnoreInstruction(*inst)) {
+        return {std::numeric_limits<int64_t>::min() + 1, forward_depth[id],
+                -id};
+      }
+      int64_t newly_live_bytes = 0;
+      for (ValueIndex val : AccountedUses(buffer_uses_[id])) {
+        if (!live_after[val]) {
+          newly_live_bytes += value_sizes_[val];
+        }
+      }
+      return {bytes_killed_backward[id] - newly_live_bytes, forward_depth[id],
+              -id};
+    };
+
+    std::multimap<ReversePriority, int32_t> ready_queue;
+    std::vector<std::optional<std::multimap<ReversePriority, int32_t>::iterator>>
+        ready_iters(num_insts);
+
+    auto add_to_reverse_ready = [&](int32_t id) {
+      int64_t killed = 0;
+      for (ValueIndex val : DefinedValues(id)) {
+        if (live_after[val]) {
+          killed += value_sizes_[val];
+        }
+      }
+      bytes_killed_backward[id] = killed;
+      ready_iters[id] = ready_queue.emplace(get_reverse_priority(id), id);
+    };
+
+    for (int32_t id = 0; id < num_insts; ++id) {
+      if (unscheduled_succ_count[id] == 0) {
+        add_to_reverse_ready(id);
+      }
+    }
+
+    std::vector<int32_t> rev_order;
+    rev_order.reserve(num_insts);
+    std::vector<int32_t> dirty_ready;
+    std::vector<uint8_t> is_dirty(num_insts, 0);
+
+    while (!ready_queue.empty()) {
+      auto best_it = std::prev(ready_queue.end());
+      int32_t best_id = best_it->second;
+      ready_queue.erase(best_it);
+      ready_iters[best_id].reset();
+      rev_order.push_back(best_id);
+
+      // Mark operand values of best_id as live before best_id, and re-score any
+      // ready instructions that also read those values.
+      for (ValueIndex val : AccountedUses(buffer_uses_[best_id])) {
+        if (!live_after[val]) {
+          live_after[val] = 1;
+          for (int32_t reader_id : value_readers_[val]) {
+            if (ready_iters[reader_id].has_value() && !is_dirty[reader_id]) {
+              is_dirty[reader_id] = 1;
+              dirty_ready.push_back(reader_id);
+            }
+          }
+        }
+      }
+      for (int32_t reader_id : dirty_ready) {
+        is_dirty[reader_id] = 0;
+        auto old_it = *ready_iters[reader_id];
+        ReversePriority new_prio = get_reverse_priority(reader_id);
+        if (new_prio != old_it->first) {
+          ready_queue.erase(old_it);
+          ready_iters[reader_id] = ready_queue.emplace(new_prio, reader_id);
+        }
+      }
+      dirty_ready.clear();
+
+      auto update_succ_count = [&](const HloInstruction* pred) {
+        int32_t pred_id = inst_id_.at(pred);
+        int32_t remaining = --unscheduled_succ_count[pred_id];
+        CHECK_GE(remaining, 0);
+        if (remaining == 0) {
+          add_to_reverse_ready(pred_id);
+        }
+      };
+      const HloInstruction* best_inst = topo_[best_id];
+      for (const HloInstruction* op : best_inst->unique_operands()) {
+        update_succ_count(op);
+      }
+      for (const HloInstruction* pred : best_inst->control_predecessors()) {
+        update_succ_count(pred);
+      }
+    }
+    CHECK_EQ(rev_order.size(), num_insts);
+
+    // Reverse into forward execution order.
+    std::vector<int32_t> initial_order(rev_order.rbegin(), rev_order.rend());
+    std::vector<int32_t> order_pos(num_insts, 0);
+    for (int32_t pos = 0; pos < num_insts; ++pos) {
+      order_pos[initial_order[pos]] = pos;
+    }
+
+    // Phase 2: Forward pull-early pass. Walk initial_order, emitting ready
+    // instructions early whenever they strictly free more bytes than they
+    // define.
+    std::vector<UseCount> unscheduled_use_count(values_.size(), 0);
+    for (int32_t id = 0; id < num_insts; ++id) {
+      for (ValueIndex val : AllUses(buffer_uses_[id])) {
+        ++unscheduled_use_count[val];
+      }
+    }
+    for (ValueIndex val : AllUses(live_out_)) {
+      ++unscheduled_use_count[val];
+    }
+
+    std::vector<int32_t> unscheduled_pred_count(num_insts, 0);
+    for (int32_t id = 0; id < num_insts; ++id) {
+      const HloInstruction* inst = topo_[id];
+      for (const HloInstruction* user : inst->users()) {
+        ++unscheduled_pred_count[inst_id_.at(user)];
+      }
+      for (const HloInstruction* succ : inst->control_successors()) {
+        ++unscheduled_pred_count[inst_id_.at(succ)];
+      }
+    }
+
+    auto pull_early_score = [&](int32_t id) -> std::optional<int64_t> {
+      const HloInstruction* inst = topo_[id];
+      const HloOpcode opcode = inst->opcode();
+      if (opcode == HloOpcode::kOutfeed && !inst->outfeed_config().empty()) {
+        return std::numeric_limits<int64_t>::max();
+      }
+      if (opcode == HloOpcode::kInfeed && !inst->infeed_config().empty()) {
+        return std::nullopt;
+      }
+      int64_t freed_bytes = 0;
+      for (ValueIndex val : AccountedUses(buffer_uses_[id])) {
+        if (unscheduled_use_count[val] == 1) {
+          freed_bytes += value_sizes_[val];
+        }
+      }
+      const int64_t delta = freed_bytes - bytes_defined_[id];
+      if (delta > 0) {
+        return delta;
+      }
+      return std::nullopt;
+    };
+
+    std::vector<uint8_t> is_ready(num_insts, 0);
+    std::vector<uint8_t> is_scheduled(num_insts, 0);
+    std::multimap<PullPriority, int32_t> pull_queue;
+    std::vector<std::optional<std::multimap<PullPriority, int32_t>::iterator>>
+        pull_iters(num_insts);
+
+    for (int32_t id = 0; id < num_insts; ++id) {
+      if (unscheduled_pred_count[id] == 0) {
+        is_ready[id] = 1;
+        if (std::optional<int64_t> score = pull_early_score(id);
+            score.has_value()) {
+          pull_iters[id] =
+              pull_queue.emplace(PullPriority{*score, -order_pos[id]}, id);
+        }
+      }
+    }
+
+    HloInstructionSequence schedule;
+    int32_t next_idx = 0;
+    for (int32_t step = 0; step < num_insts; ++step) {
+      int32_t best_id;
+      if (!pull_queue.empty()) {
+        auto best_it = std::prev(pull_queue.end());
+        best_id = best_it->second;
+        pull_queue.erase(best_it);
+        pull_iters[best_id].reset();
+      } else {
+        while (is_scheduled[initial_order[next_idx]]) {
+          ++next_idx;
+        }
+        best_id = initial_order[next_idx++];
+        CHECK(is_ready[best_id]);
+      }
+
+      is_scheduled[best_id] = 1;
+      schedule.push_back(topo_[best_id]);
+
+      for (ValueIndex val : AllUses(buffer_uses_[best_id])) {
+        UseCount& count = unscheduled_use_count[val];
+        CHECK_GT(count, 0);
+        --count;
+        if (count == 1) {
+          for (int32_t reader_id : value_readers_[val]) {
+            if (is_ready[reader_id] && !is_scheduled[reader_id] &&
+                !is_dirty[reader_id]) {
+              is_dirty[reader_id] = 1;
+              dirty_ready.push_back(reader_id);
+            }
+          }
+        }
+      }
+
+      auto update_pred_count = [&](const HloInstruction* child) {
+        int32_t child_id = inst_id_.at(child);
+        int32_t remaining = --unscheduled_pred_count[child_id];
+        CHECK_GE(remaining, 0);
+        if (remaining == 0) {
+          is_ready[child_id] = 1;
+          if (!is_dirty[child_id]) {
+            is_dirty[child_id] = 1;
+            dirty_ready.push_back(child_id);
+          }
+        }
+      };
+      const HloInstruction* best_inst = topo_[best_id];
+      for (const HloInstruction* user : best_inst->users()) {
+        update_pred_count(user);
+      }
+      for (const HloInstruction* succ : best_inst->control_successors()) {
+        update_pred_count(succ);
+      }
+
+      for (int32_t id : dirty_ready) {
+        is_dirty[id] = 0;
+        if (is_scheduled[id]) {
+          continue;
+        }
+        std::optional<int64_t> score = pull_early_score(id);
+        if (score.has_value()) {
+          PullPriority new_prio{*score, -order_pos[id]};
+          if (pull_iters[id].has_value()) {
+            if ((*pull_iters[id])->first != new_prio) {
+              pull_queue.erase(*pull_iters[id]);
+              pull_iters[id] = pull_queue.emplace(new_prio, id);
+            }
+          } else {
+            pull_iters[id] = pull_queue.emplace(new_prio, id);
+          }
+        } else if (pull_iters[id].has_value()) {
+          pull_queue.erase(*pull_iters[id]);
+          pull_iters[id].reset();
+        }
+      }
+      dirty_ready.clear();
+    }
+
+    CHECK_EQ(schedule.size(), num_insts);
+    return schedule;
+  }
+
+  HloComputation* computation_;
+  const BufferValue::SizeFunction* absl_nonnull size_function_;
+
+  std::vector<HloInstruction*> topo_;
+  absl::flat_hash_map<const HloInstruction*, int32_t> inst_id_;
+
+  std::vector<const HloValue*> values_;
+  std::vector<int64_t> value_sizes_;
+  std::vector<ValueIndex> value_index_pool_;
+  std::vector<UseRange> buffer_uses_;
+  UseRange live_out_;
+
+  std::vector<int64_t> bytes_defined_;
+  std::vector<ValueIndex> defined_value_pool_;
+  std::vector<std::pair<int64_t, int64_t>> defined_ranges_;
+  std::vector<std::vector<int32_t>> value_readers_;
+};
+
 int64_t SumBufferSizes(const HloInstruction* hlo, const HloValueSet& value_set,
                        const BufferValue::SizeFunction& size_function) {
   int64_t size = 0;
@@ -654,6 +1151,11 @@ absl::StatusOr<HloInstructionSequence> ListMemoryScheduler::Run(
   return ListScheduler::Run(computation, alias_analysis, size_function_);
 }
 
+absl::StatusOr<HloInstructionSequence> ReverseListMemoryScheduler::Run(
+    HloComputation* computation, const HloAliasAnalysis& alias_analysis) const {
+  return ReverseListScheduler::Run(computation, alias_analysis, size_function_);
+}
+
 absl::StatusOr<HloInstructionSequence> PostOrderScheduler::Run(
     HloComputation* computation, const HloAliasAnalysis& alias_analysis) const {
   return HloInstructionSequence(computation->MakeInstructionPostOrder());
@@ -669,8 +1171,12 @@ absl::StatusOr<HloSchedule> DefaultMemoryScheduler::Run(
   // - DFS visits HLOs in postorder, with a heuristic to decide the order of
   //   children.
   // - Postorder does not use any heuristics.
+  // - ReverseList runs the list heuristic backwards from the root with a
+  //   forward pull-early pass, avoiding deferring multi-step memory-freeing
+  //   subgraphs such as weight gradients.
   // List wins for most of our benchmarks; postorder-based schedulers win for
-  // some RNNs.
+  // some RNNs, and reverse-list wins when forward greedy heuristics defer
+  // multi-step memory-freeing subgraphs.
   MemorySchedulerMetrics memory_scheduler_metrics;
   int64_t list_memory;
   ABSL_ASSIGN_OR_RETURN(HloSchedule list_sequence,
@@ -707,8 +1213,22 @@ absl::StatusOr<HloSchedule> DefaultMemoryScheduler::Run(
   VLOG(2) << "Min-memory post order sequence: "
           << HumanReadableNumBytes(post_order_memory);
 
+  int64_t reverse_list_memory;
+  ABSL_ASSIGN_OR_RETURN(
+      HloSchedule reverse_list_sequence,
+      reverse_list_scheduler_.Run(module, alias_analysis, execution_threads,
+                                  &reverse_list_memory));
+  MetricsForSingleMemoryScheduler* reverse_list_metrics =
+      memory_scheduler_metrics.add_schedulers();
+  reverse_list_metrics->set_type(MemorySchedulerProto::REVERSE_LIST);
+  reverse_list_metrics->set_peak_memory(reverse_list_memory);
+  reverse_list_metrics->set_valid_schedule(true);
+  VLOG(2) << "Min-memory reverse list sequence: "
+          << HumanReadableNumBytes(reverse_list_memory);
+
   HloSchedule* selected_sequence;
-  auto min_memory = std::min({dfs_memory, post_order_memory, list_memory});
+  auto min_memory = std::min(
+      {dfs_memory, post_order_memory, list_memory, reverse_list_memory});
   if (peak_memory) {
     *peak_memory = min_memory;
   }
@@ -723,11 +1243,16 @@ absl::StatusOr<HloSchedule> DefaultMemoryScheduler::Run(
             << HumanReadableNumBytes(dfs_memory);
     selected_sequence = &dfs_sequence;
     memory_scheduler_metrics.set_selected_scheduler_idx(1);
-  } else {
+  } else if (min_memory == post_order_memory) {
     VLOG(2) << "Chose min-memory post_order sequence: "
             << HumanReadableNumBytes(post_order_memory);
     selected_sequence = &post_order_sequence;
     memory_scheduler_metrics.set_selected_scheduler_idx(2);
+  } else {
+    VLOG(2) << "Chose min-memory reverse_list sequence: "
+            << HumanReadableNumBytes(reverse_list_memory);
+    selected_sequence = &reverse_list_sequence;
+    memory_scheduler_metrics.set_selected_scheduler_idx(3);
   }
 
   if (auto status =

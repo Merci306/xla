@@ -121,6 +121,28 @@ class ListMemoryScheduler : public ComputationSchedulerAlgorithm {
       const HloAliasAnalysis& alias_analysis) const override;
 };
 
+// Reverse list scheduler that builds a memory-minimizing schedule from the
+// computation root backwards, followed by a forward pass that pulls
+// memory-freeing instructions earlier once their operands are available.
+class ReverseListMemoryScheduler : public ComputationSchedulerAlgorithm {
+ public:
+  ReverseListMemoryScheduler(
+      const AliasInfo* alias_info,
+      const BufferValue::SizeFunction* absl_nonnull size_function,
+      SchedulerPostprocessor postprocessor = {})
+      : ComputationSchedulerAlgorithm(alias_info, size_function,
+                                      std::move(postprocessor)) {}
+  ReverseListMemoryScheduler(const AliasInfo* alias_info,
+                             BufferValue::SizeFunction size_function,
+                             SchedulerPostprocessor postprocessor = {})
+      : ComputationSchedulerAlgorithm(alias_info, std::move(size_function),
+                                      std::move(postprocessor)) {}
+  using ModuleSchedulerAlgorithm::Run;
+  absl::StatusOr<HloInstructionSequence> Run(
+      HloComputation* computation,
+      const HloAliasAnalysis& alias_analysis) const override;
+};
+
 // DFS-order scheduler with a heuristic to decide which operand to visit first.
 class DFSMemoryScheduler : public ComputationSchedulerAlgorithm {
  public:
@@ -189,9 +211,10 @@ class PostOrderScheduler : public ComputationSchedulerAlgorithm {
 };
 
 // The default scheduling algorithm. Runs the list scheduler, the DFS scheduler,
-// and the post-order scheduler and chooses whichever returns a lower min-
-// memory, not accounting for fragmentation. peak_memory (may be nullptr) is set
-// to the peak memory of the resulting schedule according to the HeapSimulator.
+// the post-order scheduler, and the reverse list scheduler, and chooses
+// whichever returns a lower min-memory, not accounting for fragmentation.
+// peak_memory (may be nullptr) is set to the peak memory of the resulting
+// schedule according to the HeapSimulator.
 class DefaultMemoryScheduler : public ModuleSchedulerAlgorithm {
  public:
   DefaultMemoryScheduler(
@@ -202,7 +225,8 @@ class DefaultMemoryScheduler : public ModuleSchedulerAlgorithm {
         size_function_(size_function),
         list_scheduler_(alias_info, size_function_, postprocessor),
         dfs_scheduler_(alias_info, size_function_, postprocessor),
-        post_order_scheduler_(alias_info, size_function_, postprocessor) {}
+        post_order_scheduler_(alias_info, size_function_, postprocessor),
+        reverse_list_scheduler_(alias_info, size_function_, postprocessor) {}
   // Variant of the above constructor that takes ownership of the size function.
   DefaultMemoryScheduler(const AliasInfo* alias_info,
                          BufferValue::SizeFunction size_function,
@@ -212,7 +236,8 @@ class DefaultMemoryScheduler : public ModuleSchedulerAlgorithm {
         size_function_(&*owned_size_function_),
         list_scheduler_(alias_info, size_function_, postprocessor),
         dfs_scheduler_(alias_info, size_function_, postprocessor),
-        post_order_scheduler_(alias_info, size_function_, postprocessor) {}
+        post_order_scheduler_(alias_info, size_function_, postprocessor),
+        reverse_list_scheduler_(alias_info, size_function_, postprocessor) {}
   absl::StatusOr<HloSchedule> Run(
       HloModule* module, const HloAliasAnalysis& alias_analysis,
       const absl::flat_hash_set<absl::string_view>& execution_threads,
@@ -224,6 +249,7 @@ class DefaultMemoryScheduler : public ModuleSchedulerAlgorithm {
   ListMemoryScheduler list_scheduler_;
   DFSMemoryScheduler dfs_scheduler_;
   PostOrderScheduler post_order_scheduler_;
+  ReverseListMemoryScheduler reverse_list_scheduler_;
 };
 
 // Returns an HloSchedule which seeks to minimize the memory required for the
