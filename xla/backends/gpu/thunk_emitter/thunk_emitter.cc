@@ -1529,12 +1529,88 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitGenericCustomCall(
   return thunks;
 }
 
+namespace {
+
+// Returns true when `instr` is an IRFFT whose input buffer slice is guaranteed
+// dead after `instr` finishes and safe to overwrite in place (avoiding cuFFT's
+// defensive temporary input copy).
+bool CanOverwriteIrfftInput(const HloFftInstruction* instr,
+                            const BufferAllocation::Slice& arg_slice,
+                            const BufferAllocation::Slice& dest_slice,
+                            const BufferAssignment& buffer_assignment) {
+  if (instr->fft_type() != FftType::IRFFT ||
+      arg_slice.OverlapsWith(dest_slice)) {
+    return false;
+  }
+  const BufferAllocation* allocation = arg_slice.allocation();
+  if (allocation == nullptr || allocation->is_constant()) {
+    return false;
+  }
+  const HloModule* module = instr->GetModule();
+  if (allocation->is_entry_computation_parameter()) {
+    if (module == nullptr ||
+        !module->input_output_alias_config().ParameterHasAlias(
+            allocation->parameter_number(), allocation->param_shape_index())) {
+      return false;
+    }
+  }
+  const HloLiveRange& live_range = buffer_assignment.hlo_live_range();
+  if (!live_range.total_order_scheduled()) {
+    return false;
+  }
+  auto instr_time_it = live_range.instruction_schedule().find(instr);
+  if (instr_time_it == live_range.instruction_schedule().end()) {
+    return false;
+  }
+  const HloLiveRange::LogicalTime fft_time = instr_time_it->second;
+  const auto& buffer_live_ranges = live_range.buffer_live_ranges();
+
+  // Every HloValue flowing into operand 0 must end at or before this IRFFT.
+  const auto& operand_values =
+      buffer_assignment.dataflow_analysis().GetValueSet(instr->operand(0));
+  if (operand_values.values().empty()) {
+    return false;
+  }
+  for (const HloValue* value : operand_values.values()) {
+    auto it = buffer_live_ranges.find(value);
+    if (it == buffer_live_ranges.end() || it->second.end > fft_time) {
+      return false;
+    }
+  }
+
+  // Also verify no other value sharing any byte of `arg_slice` remains live
+  // past `fft_time` (e.g. a larger parent buffer or loop-carried alias).
+  const int64_t arg_start = arg_slice.offset();
+  const int64_t arg_end = arg_slice.offset() + arg_slice.size();
+  for (const auto& [value, offset_size] :
+       buffer_assignment.assigned_buffers(*allocation)) {
+    const int64_t val_start = offset_size.offset;
+    const int64_t val_end = offset_size.offset + offset_size.size;
+    if (val_end <= arg_start || val_start >= arg_end) {
+      continue;
+    }
+    auto it = buffer_live_ranges.find(value);
+    if (it == buffer_live_ranges.end()) {
+      return false;
+    }
+    if (it->second.start <= fft_time && it->second.end > fft_time) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+}  // namespace
+
 absl::StatusOr<ThunkSequence> ThunkEmitter::EmitFft(
     const HloFftInstruction* instr) {
   ABSL_ASSIGN_OR_RETURN(BufferAllocation::Slice arg_slice,
                         GetAllocationSlice(instr->operand(0)));
   ABSL_ASSIGN_OR_RETURN(BufferAllocation::Slice dest_slice,
                         GetAllocationSlice(instr));
+  const bool can_overwrite_input = CanOverwriteIrfftInput(
+      instr, arg_slice, dest_slice, thunk_emitter_context_->buffer_assignment());
   return ThunkSequence::Of<FftThunk>(
       Thunk::ThunkInfo::WithProfileAnnotation(
           instr, thunk_emitter_context_->GetNextThunkId()),
@@ -1543,7 +1619,8 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitFft(
       /*output_buffer=*/dest_slice,
       /*input_shape=*/instr->operand(0)->shape(),
       /*output_shape=*/instr->shape(),
-      thunk_emitter_context_->gpu_topology().num_devices_per_host());
+      thunk_emitter_context_->gpu_topology().num_devices_per_host(),
+      can_overwrite_input);
 }
 
 absl::StatusOr<ThunkSequence> ThunkEmitter::EmitTriangularSolveCustomCall(

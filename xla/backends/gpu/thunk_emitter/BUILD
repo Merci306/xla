@@ -343,6 +343,7 @@ xla_cc_test(
         "//xla/backends/gpu/libraries/native_custom_call_thunks:native_custom_call_handler_registry",
         "//xla/backends/gpu/runtime:custom_call_thunk",
         "//xla/backends/gpu/runtime:custom_kernel_thunk",
+        "//xla/backends/gpu/runtime:fft_thunk",
         "//xla/backends/gpu/runtime:sequential_thunk",
         "//xla/backends/gpu/runtime:thunk",
         "//xla/backends/gpu/target_config",

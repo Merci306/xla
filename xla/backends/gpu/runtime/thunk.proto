@@ -377,6 +377,7 @@ message FftThunkProto {
   xla.buffer_assignment.BufferAllocationSliceProto output_buffer = 4;
   xla.ShapeProto input_shape = 5;
   xla.ShapeProto output_shape = 6;
+  bool can_overwrite_input = 7;
 }
 
 message CustomCallThunkProto {

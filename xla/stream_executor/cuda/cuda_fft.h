@@ -104,6 +104,12 @@ class CUDAFft : public fft::FftSupport {
   ~CUDAFft() override {}
 
   TENSORFLOW_STREAM_EXECUTOR_GPU_FFT_SUPPORT_OVERRIDES
+  bool DoFft(Stream* stream, fft::Plan* plan,
+             const DeviceAddress<std::complex<float>>& input,
+             DeviceAddress<float>* output, bool can_overwrite_input) override;
+  bool DoFft(Stream* stream, fft::Plan* plan,
+             const DeviceAddress<std::complex<double>>& input,
+             DeviceAddress<double>* output, bool can_overwrite_input) override;
 
  private:
   StreamExecutor* parent_;
@@ -122,7 +128,8 @@ class CUDAFft : public fft::FftSupport {
   template <typename FuncT, typename InputT, typename OutputT>
   bool DoFftInternal(Stream* stream, fft::Plan* plan, FuncT cufft_exec,
                      const DeviceAddress<InputT>& input,
-                     DeviceAddress<OutputT>* output);
+                     DeviceAddress<OutputT>* output,
+                     bool can_overwrite_input = false);
 
   CUDAFft(const CUDAFft&) = delete;
   void operator=(const CUDAFft&) = delete;

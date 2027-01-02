@@ -146,6 +146,21 @@ class FftSupport {
                      const DeviceAddress<std::complex<double>>& input,
                      DeviceAddress<double>* output) = 0;
 
+  // Same as the complex-to-real DoFft overloads above, except when
+  // `can_overwrite_input` is true the backend is permitted to mutate `input`
+  // in place (e.g. skipping defensive copies when cuFFT overwrites IRFFT
+  // inputs).
+  virtual bool DoFft(Stream* stream, Plan* plan,
+                     const DeviceAddress<std::complex<float>>& input,
+                     DeviceAddress<float>* output, bool can_overwrite_input) {
+    return DoFft(stream, plan, input, output);
+  }
+  virtual bool DoFft(Stream* stream, Plan* plan,
+                     const DeviceAddress<std::complex<double>>& input,
+                     DeviceAddress<double>* output, bool can_overwrite_input) {
+    return DoFft(stream, plan, input, output);
+  }
+
  protected:
   FftSupport() = default;
 

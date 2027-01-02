@@ -48,6 +48,7 @@ limitations under the License.
 #include "xla/backends/gpu/libraries/native_custom_call_thunks/native_custom_call_handler_registry.h"
 #include "xla/backends/gpu/runtime/custom_call_thunk.h"
 #include "xla/backends/gpu/runtime/custom_kernel_thunk.h"
+#include "xla/backends/gpu/runtime/fft_thunk.h"
 #include "xla/backends/gpu/runtime/sequential_thunk.h"
 #include "xla/backends/gpu/runtime/thunk.h"
 #include "xla/backends/gpu/target_config/target_config.h"
@@ -689,6 +690,87 @@ TEST_F(CompileModuleToLlvmIrTest,
   tsl::Env::Default()->DeleteFile(disk_cache_file).IgnoreError();
   EXPECT_EQ(compile_calls.load(std::memory_order_seq_cst), 3);
   EXPECT_THAT(collect_cubins(disk_cache_results), ElementsAre(ElementsAre(3)));
+}
+
+TEST_F(CompileModuleToLlvmIrTest, IrfftMarksDeadTempInputConsumable) {
+  auto find_fft_thunks = [](const CompileModuleResults& results) {
+    std::vector<const FftThunk*> thunks;
+    for (const std::unique_ptr<Thunk>& thunk : results.executable->thunks()) {
+      if (thunk->kind() == Thunk::kFft) {
+        thunks.push_back(static_cast<const FftThunk*>(thunk.get()));
+      }
+    }
+    return thunks;
+  };
+  auto dummy_llvm_compiler =
+      [](llvm::Module&, absl::optional_ref<const GpuKernelSpec>,
+         absl::string_view, const se::DeviceDescription&,
+         const DebugOptions&) -> absl::StatusOr<std::vector<uint8_t>> {
+    return std::vector<uint8_t>{};
+  };
+
+  // Case 1: Dead temporary buffer fed into IRFFT -> input can be overwritten
+  // (BufferUse::Consume: HasDefinedContentsOnInput=true,
+  // HasDefinedContentsOnOutput=false).
+  {
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<VerifiedHloModule> module,
+        ParseAndReturnVerifiedModule(R"hlo(
+HloModule dead_irfft, is_scheduled=true
+ENTRY main {
+  p0 = f32[128] parameter(0)
+  freq = c64[65] fft(p0), fft_type=RFFT, fft_length={128}
+  ROOT out = f32[128] fft(freq), fft_type=IRFFT, fft_length={128}
+}
+)hlo"));
+    ASSERT_OK_AND_ASSIGN(CompileModuleResults results,
+                         CompileToThunks(module.get(), dummy_llvm_compiler));
+    auto fft_thunks = find_fft_thunks(results);
+    ASSERT_EQ(fft_thunks.size(), 2);
+    // First thunk is RFFT (forward): must remain read-only.
+    EXPECT_TRUE(fft_thunks[0]->buffer_uses()[0].HasDefinedContentsOnOutput());
+    // Second thunk is IRFFT with dead temp input: can overwrite input.
+    EXPECT_FALSE(fft_thunks[1]->buffer_uses()[0].HasDefinedContentsOnOutput());
+  }
+
+  // Case 2: Live temporary buffer also returned in output tuple -> must NOT
+  // overwrite input.
+  {
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<VerifiedHloModule> module,
+        ParseAndReturnVerifiedModule(R"hlo(
+HloModule live_irfft, is_scheduled=true
+ENTRY main {
+  p0 = f32[128] parameter(0)
+  freq = c64[65] fft(p0), fft_type=RFFT, fft_length={128}
+  out = f32[128] fft(freq), fft_type=IRFFT, fft_length={128}
+  ROOT tup = (c64[65], f32[128]) tuple(freq, out)
+}
+)hlo"));
+    ASSERT_OK_AND_ASSIGN(CompileModuleResults results,
+                         CompileToThunks(module.get(), dummy_llvm_compiler));
+    auto fft_thunks = find_fft_thunks(results);
+    ASSERT_EQ(fft_thunks.size(), 2);
+    EXPECT_TRUE(fft_thunks[1]->buffer_uses()[0].HasDefinedContentsOnOutput());
+  }
+
+  // Case 3: Non-donated entry parameter fed into IRFFT -> must NOT overwrite.
+  {
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<VerifiedHloModule> module,
+        ParseAndReturnVerifiedModule(R"hlo(
+HloModule param_irfft, is_scheduled=true
+ENTRY main {
+  p0 = c64[65] parameter(0)
+  ROOT out = f32[128] fft(p0), fft_type=IRFFT, fft_length={128}
+}
+)hlo"));
+    ASSERT_OK_AND_ASSIGN(CompileModuleResults results,
+                         CompileToThunks(module.get(), dummy_llvm_compiler));
+    auto fft_thunks = find_fft_thunks(results);
+    ASSERT_EQ(fft_thunks.size(), 1);
+    EXPECT_TRUE(fft_thunks[0]->buffer_uses()[0].HasDefinedContentsOnOutput());
+  }
 }
 }  // namespace
 }  // namespace xla::gpu

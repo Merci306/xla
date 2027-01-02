@@ -78,6 +78,55 @@ TEST(FftThunkTest, ProtoRoundTrip) {
                           /*devices_per_host=*/1));
   ASSERT_OK_AND_ASSIGN(ThunkProto round_trip_proto, thunk->ToProto());
   EXPECT_THAT(round_trip_proto, EqualsProto(proto));
+  EXPECT_FALSE(thunk->can_overwrite_input());
+  EXPECT_TRUE(thunk->buffer_uses()[0].HasDefinedContentsOnOutput());
+}
+
+TEST(FftThunkTest, ProtoRoundTripCanOverwriteInput) {
+  auto proto = ParseTextProtoOrDie<ThunkProto>(R"pb(
+    thunk_info { profile_annotation: "irfft_dead_input" }
+    fft_thunk {
+      fft_type: IRFFT
+      fft_length: [ 64, 64 ]
+      input_buffer { buffer_allocation_index: 0 offset: 0 size: 1024 }
+      output_buffer { buffer_allocation_index: 1 offset: 0 size: 1024 }
+      input_shape {
+        element_type: C64
+        dimensions: [ 64, 33 ]
+        layout {
+          minor_to_major: [ 1, 0 ]
+          tail_padding_alignment_in_elements: 1
+        }
+        is_dynamic_dimension: [ false, false ]
+      }
+      output_shape {
+        element_type: F32
+        dimensions: [ 64, 64 ]
+        layout {
+          minor_to_major: [ 1, 0 ]
+          tail_padding_alignment_in_elements: 1
+        }
+        is_dynamic_dimension: [ false, false ]
+      }
+      can_overwrite_input: true
+    }
+  )pb");
+
+  std::vector<BufferAllocation> buffer_allocations;
+  buffer_allocations.emplace_back(/*index=*/0, /*size=*/1024, /*color=*/0);
+  buffer_allocations.emplace_back(/*index=*/1, /*size=*/1024, /*color=*/0);
+
+  ASSERT_OK_AND_ASSIGN(Thunk::ThunkInfo thunk_info,
+                       Thunk::ThunkInfo::FromProto(proto.thunk_info()));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<FftThunk> thunk,
+      FftThunk::FromProto(thunk_info, proto.fft_thunk(), buffer_allocations,
+                          /*devices_per_host=*/1));
+  EXPECT_TRUE(thunk->can_overwrite_input());
+  EXPECT_TRUE(thunk->buffer_uses()[0].HasDefinedContentsOnInput());
+  EXPECT_FALSE(thunk->buffer_uses()[0].HasDefinedContentsOnOutput());
+  ASSERT_OK_AND_ASSIGN(ThunkProto round_trip_proto, thunk->ToProto());
+  EXPECT_THAT(round_trip_proto, EqualsProto(proto));
 }
 
 }  // namespace

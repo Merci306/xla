@@ -73,7 +73,7 @@ class FftThunk : public Thunk {
            const BufferAllocation::Slice& input_buffer,
            const BufferAllocation::Slice& output_buffer,
            const Shape& input_shape, const Shape& output_shape,
-           int devices_per_host);
+           int devices_per_host, bool can_overwrite_input = false);
 
   FftThunk(const FftThunk&) = delete;             // Cannot share fft_plan_
   FftThunk& operator=(const FftThunk&) = delete;  // Cannot share fft_plan_
@@ -81,9 +81,12 @@ class FftThunk : public Thunk {
   // Does the FFT for the thunk on "stream".
   absl::Status ExecuteOnStream(const ExecuteParams& params) override;
 
+  bool can_overwrite_input() const { return can_overwrite_input_; }
+
   BufferUses buffer_uses() const override {
     return {
-        BufferUse::Read(input_buffer_, input_shape_),
+        can_overwrite_input_ ? BufferUse::Consume(input_buffer_, input_shape_)
+                             : BufferUse::Read(input_buffer_, input_shape_),
         BufferUse::Write(output_buffer_, output_shape_),
     };
   }
@@ -106,6 +109,7 @@ class FftThunk : public Thunk {
 
   const Shape input_shape_;
   const Shape output_shape_;
+  const bool can_overwrite_input_;
 };
 
 absl::Status RunFft(se::DeviceAddressBase input, const Shape& input_shape,
@@ -113,7 +117,8 @@ absl::Status RunFft(se::DeviceAddressBase input, const Shape& input_shape,
                     se::fft::Type fft_type,
                     absl::Span<const int64_t> fft_length, int device_ordinal,
                     FftPlanCache* fft_plan_cache, se::Stream* stream,
-                    se::DeviceAddressAllocator* memory_allocator);
+                    se::DeviceAddressAllocator* memory_allocator,
+                    bool can_overwrite_input = false);
 
 }  // namespace gpu
 }  // namespace xla

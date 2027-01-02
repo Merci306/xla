@@ -352,7 +352,8 @@ void CUDAFft::UpdatePlanWithScratchAllocator(
 template <typename FuncT, typename InputT, typename OutputT>
 bool CUDAFft::DoFftInternal(Stream* stream, fft::Plan* plan, FuncT cufftExec,
                             const DeviceAddress<InputT>& input,
-                            DeviceAddress<OutputT>* output) {
+                            DeviceAddress<OutputT>* output,
+                            bool can_overwrite_input) {
   CUDAFftPlan* cuda_fft_plan = dynamic_cast<CUDAFftPlan*>(plan);
 
   DeviceAddress<InputT> input_maybe_copy = input;
@@ -368,9 +369,9 @@ bool CUDAFft::DoFftInternal(Stream* stream, fft::Plan* plan, FuncT cufftExec,
 
 #if CUDA_VERSION >= 10010
   // Workaround a cuFFT bug, which mutates the input buffer when it shouldn't.
-  // See b/155276727 and go/nvbugs/2959622.
-  // TODO(b/155276727): refine the bounding condition.
-  if (input.opaque() != output->opaque() &&
+  // See b/155276727 and go/nvbugs/2959622. Skip the defensive copy when the
+  // caller guarantees the input buffer is dead after this FFT.
+  if (!can_overwrite_input && input.opaque() != output->opaque() &&
       (std::is_same<InputT, std::complex<float>>::value ||
        std::is_same<InputT, std::complex<double>>::value) &&
       (std::is_same<OutputT, float>::value ||
@@ -458,7 +459,16 @@ bool CUDAFft::DoFftWithDirectionInternal(Stream* stream, fft::Plan* plan,
     return DoFftInternal(                                                    \
         stream, plan,                                                        \
         [](auto... args) { return cufftExec##__fft_type3(args...); }, input, \
-        output);                                                             \
+        output, /*can_overwrite_input=*/false);                              \
+  }                                                                          \
+  bool CUDAFft::DoFft(Stream* stream, fft::Plan* plan,                       \
+                      const DeviceAddress<std::complex<__type>>& input,      \
+                      DeviceAddress<__type>* output,                         \
+                      bool can_overwrite_input) {                            \
+    return DoFftInternal(                                                    \
+        stream, plan,                                                        \
+        [](auto... args) { return cufftExec##__fft_type3(args...); }, input, \
+        output, can_overwrite_input);                                        \
   }
 
 STREAM_EXECUTOR_CUDA_DEFINE_FFT(float, C2C, R2C, C2R)

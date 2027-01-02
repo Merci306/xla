@@ -128,7 +128,7 @@ FftThunk::FftThunk(ThunkInfo thunk_info, FftType fft_type,
                    const BufferAllocation::Slice& input_buffer,
                    const BufferAllocation::Slice& output_buffer,
                    const Shape& input_shape, const Shape& output_shape,
-                   int devices_per_host)
+                   int devices_per_host, bool can_overwrite_input)
     : Thunk(Kind::kFft, thunk_info),
       fft_type_(
           FftTypeToSeType(fft_type, input_shape.element_type() == F64 ||
@@ -138,7 +138,8 @@ FftThunk::FftThunk(ThunkInfo thunk_info, FftType fft_type,
       input_buffer_(input_buffer),
       output_buffer_(output_buffer),
       input_shape_(input_shape),
-      output_shape_(output_shape) {}
+      output_shape_(output_shape),
+      can_overwrite_input_(can_overwrite_input) {}
 
 absl::Status FftThunk::ExecuteOnStream(const ExecuteParams& params) {
   auto& buffer_allocations = *params.buffer_allocations;
@@ -147,7 +148,8 @@ absl::Status FftThunk::ExecuteOnStream(const ExecuteParams& params) {
       buffer_allocations.GetDeviceAddress(input_buffer_), input_shape_,
       buffer_allocations.GetDeviceAddress(output_buffer_), output_shape_,
       fft_type_, fft_length_, buffer_allocations.device_ordinal(),
-      &fft_plan_cache_, params.stream, buffer_allocations.memory_allocator());
+      &fft_plan_cache_, params.stream, buffer_allocations.memory_allocator(),
+      can_overwrite_input_);
 }
 
 absl::Status RunFft(se::DeviceAddressBase input, const Shape& input_shape,
@@ -155,7 +157,8 @@ absl::Status RunFft(se::DeviceAddressBase input, const Shape& input_shape,
                     se::fft::Type fft_type, absl::Span<const int64_t> fft_len,
                     int device_ordinal, FftPlanCache* fft_plan_cache,
                     se::Stream* stream,
-                    se::DeviceAddressAllocator* memory_allocator) {
+                    se::DeviceAddressAllocator* memory_allocator,
+                    bool can_overwrite_input) {
   VLOG(3) << "FFT type: " << FftTypeToString(fft_type);
   VLOG(3) << "Input shape: " << ShapeUtil::HumanStringWithLayout(input_shape);
   VLOG(3) << "Output shape: " << ShapeUtil::HumanStringWithLayout(output_shape);
@@ -264,7 +267,8 @@ absl::Status RunFft(se::DeviceAddressBase input, const Shape& input_shape,
     case se::fft::Type::kC2R: {
       se::DeviceAddress<complex64> input_data(input);
       se::DeviceAddress<float> output_data(output);
-      launch_ok = fft->DoFft(stream, fft_plan.get(), input_data, &output_data);
+      launch_ok = fft->DoFft(stream, fft_plan.get(), input_data, &output_data,
+                             can_overwrite_input);
       if (launch_ok) {
         ABSL_ASSIGN_OR_RETURN(auto blas, GetBlas(stream));
         launch_ok =
@@ -276,7 +280,8 @@ absl::Status RunFft(se::DeviceAddressBase input, const Shape& input_shape,
     case se::fft::Type::kZ2D: {
       se::DeviceAddress<complex128> input_data(input);
       se::DeviceAddress<double> output_data(output);
-      launch_ok = fft->DoFft(stream, fft_plan.get(), input_data, &output_data);
+      launch_ok = fft->DoFft(stream, fft_plan.get(), input_data, &output_data,
+                             can_overwrite_input);
       if (launch_ok) {
         ABSL_ASSIGN_OR_RETURN(auto blas, GetBlas(stream));
         launch_ok =
@@ -316,7 +321,8 @@ absl::StatusOr<std::unique_ptr<FftThunk>> FftThunk::FromProto(
 
   return std::make_unique<FftThunk>(
       thunk_info, proto.fft_type(), std::move(fft_length), input_buffer,
-      output_buffer, input_shape, output_shape, devices_per_host);
+      output_buffer, input_shape, output_shape, devices_per_host,
+      proto.can_overwrite_input());
 }
 
 absl::StatusOr<ThunkProto> FftThunk::ToProto() const {
@@ -336,6 +342,9 @@ absl::StatusOr<ThunkProto> FftThunk::ToProto() const {
 
   *proto->mutable_input_shape() = input_shape_.ToProto();
   *proto->mutable_output_shape() = output_shape_.ToProto();
+  if (can_overwrite_input_) {
+    proto->set_can_overwrite_input(true);
+  }
 
   return thunk_proto;
 }
