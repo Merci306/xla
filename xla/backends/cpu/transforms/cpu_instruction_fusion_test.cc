@@ -1579,5 +1579,126 @@ TEST_F(InstructionFusionTest, LoopFusionOperandBudgetRejectsMalformedValue) {
               absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
+TEST_F(InstructionFusionTest, DoesNotFuseVectorizableIndexChainIntoGather) {
+  // Reproducer for issue #53900: an elementwise chain computing gather indices
+  // must stay in its own vectorizable loop fusion instead of being fused into
+  // the gather (which de-vectorizes the entire chain).
+  constexpr absl::string_view kHlo = R"(
+HloModule gather_index_chain
+
+ENTRY main {
+  table = f32[1024] parameter(0)
+  x = f32[4096] parameter(1)
+  c_scale = f32[] constant(0.999)
+  scale = f32[4096] broadcast(c_scale), dimensions={}
+  c_bias = f32[] constant(0.001)
+  bias = f32[4096] broadcast(c_bias), dimensions={}
+  c_size = f32[] constant(1024.0)
+  size = f32[4096] broadcast(c_size), dimensions={}
+  m0 = f32[4096] multiply(x, scale)
+  a0 = f32[4096] add(m0, bias)
+  m1 = f32[4096] multiply(a0, scale)
+  a1 = f32[4096] add(m1, bias)
+  scaled = f32[4096] multiply(a1, size)
+  floored = f32[4096] floor(scaled)
+  idx = s32[4096] convert(floored)
+  idx_2d = s32[4096,1] reshape(idx)
+  ROOT out = f32[4096] gather(table, idx_2d),
+      offset_dims={},
+      collapsed_slice_dims={0},
+      start_index_map={0},
+      index_vector_dim=1,
+      slice_sizes={1}
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  ASSERT_OK_AND_ASSIGN(bool changed,
+                       CpuInstructionFusion(&alias_info_).Run(module.get()));
+  EXPECT_TRUE(changed);
+
+  // The index chain should be fused into its own pure-elementwise loop fusion,
+  // separate from the gather.
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  EXPECT_GE(FusionCount(*module), 2) << module->ToString();
+  if (root->opcode() == HloOpcode::kFusion) {
+    EXPECT_THAT(root->fused_instructions(),
+                Not(Contains(op::Floor())))
+        << module->ToString();
+  }
+}
+
+TEST_F(InstructionFusionTest, StillFusesSingleCheapIndexOpIntoGather) {
+  // A trivial single-op index adjustment should still fuse into gather to avoid
+  // materializing an intermediate index buffer.
+  constexpr absl::string_view kHlo = R"(
+HloModule gather_simple_index
+
+ENTRY main {
+  table = f32[1024] parameter(0)
+  idx = s32[4096] parameter(1)
+  one_s = s32[] constant(1)
+  one = s32[4096] broadcast(one_s), dimensions={}
+  shifted = s32[4096] add(idx, one)
+  idx_2d = s32[4096,1] reshape(shifted)
+  ROOT out = f32[4096] gather(table, idx_2d),
+      offset_dims={},
+      collapsed_slice_dims={0},
+      start_index_map={0},
+      index_vector_dim=1,
+      slice_sizes={1}
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  ASSERT_OK_AND_ASSIGN(bool changed,
+                       CpuInstructionFusion(&alias_info_).Run(module.get()));
+  EXPECT_TRUE(changed);
+  EXPECT_EQ(FusionCount(*module), 1) << module->ToString();
+}
+
+TEST_F(InstructionFusionTest,
+       DoesNotFuseIndexChainIntoPostGatherFusionButFusesPostOp) {
+  constexpr absl::string_view kHlo = R"(
+HloModule gather_index_chain_and_post_add
+
+ENTRY main {
+  table = f32[1024] parameter(0)
+  x = f32[4096] parameter(1)
+  c_scale = f32[] constant(0.999)
+  scale = f32[4096] broadcast(c_scale), dimensions={}
+  c_bias = f32[] constant(0.001)
+  bias = f32[4096] broadcast(c_bias), dimensions={}
+  c_size = f32[] constant(1024.0)
+  size = f32[4096] broadcast(c_size), dimensions={}
+  m0 = f32[4096] multiply(x, scale)
+  a0 = f32[4096] add(m0, bias)
+  m1 = f32[4096] multiply(a0, scale)
+  a1 = f32[4096] add(m1, bias)
+  scaled = f32[4096] multiply(a1, size)
+  floored = f32[4096] floor(scaled)
+  idx = s32[4096] convert(floored)
+  idx_2d = s32[4096,1] reshape(idx)
+  g = f32[4096] gather(table, idx_2d),
+      offset_dims={},
+      collapsed_slice_dims={0},
+      start_index_map={0},
+      index_vector_dim=1,
+      slice_sizes={1}
+  ROOT out = f32[4096] add(g, bias)
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  ASSERT_OK_AND_ASSIGN(bool changed,
+                       CpuInstructionFusion(&alias_info_).Run(module.get()));
+  EXPECT_TRUE(changed);
+  // Expect 2 fusions: one pure-elementwise fusion for the index chain and one
+  // fusion containing gather + post-gather add.
+  EXPECT_EQ(FusionCount(*module), 2) << module->ToString();
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  ASSERT_EQ(root->opcode(), HloOpcode::kFusion);
+  EXPECT_THAT(root->fused_instructions(), Contains(op::Gather()));
+  EXPECT_THAT(root->fused_instructions(), Contains(op::Add()));
+  EXPECT_THAT(root->fused_instructions(), Not(Contains(op::Floor())));
+}
+
 }  // namespace
 }  // namespace xla::cpu

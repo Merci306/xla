@@ -18,8 +18,10 @@ limitations under the License.
 #include <algorithm>
 #include <cstdint>
 #include <limits>
+#include <vector>
 
 #include "absl/algorithm/container.h"
+#include "absl/container/flat_hash_set.h"
 #include "absl/log/log.h"
 #include "absl/types/span.h"
 #include "xla/codegen/emitters/elemental_hlo_to_mlir.h"
@@ -177,6 +179,102 @@ int64_t OperandCountAfterFusing(const HloInstruction* fusion,
     }
   }
   return count;
+}
+
+// Returns true if `consumer`'s operand `operand_index` feeds the `start_indices`
+// operand (operand 1) of a kGather instruction (directly or through view/data
+// movement ops inside a loop fusion).
+bool OperandFeedsGatherIndices(const HloInstruction* consumer,
+                               int64_t operand_index) {
+  if (consumer->opcode() == HloOpcode::kGather) {
+    return operand_index == 1;
+  }
+  if (consumer->opcode() != HloOpcode::kFusion) {
+    return false;
+  }
+  const HloInstruction* param = consumer->fused_parameter(operand_index);
+  std::vector<const HloInstruction*> worklist = {param};
+  absl::flat_hash_set<const HloInstruction*> visited = {param};
+  while (!worklist.empty()) {
+    const HloInstruction* cur = worklist.back();
+    worklist.pop_back();
+    for (const HloInstruction* user : cur->users()) {
+      if (user->opcode() == HloOpcode::kGather && user->operand(1) == cur) {
+        return true;
+      }
+      if ((user->opcode() == HloOpcode::kBitcast ||
+           user->opcode() == HloOpcode::kReshape ||
+           user->opcode() == HloOpcode::kCopy ||
+           user->opcode() == HloOpcode::kBroadcast ||
+           user->opcode() == HloOpcode::kSlice ||
+           user->opcode() == HloOpcode::kTranspose) &&
+          visited.insert(user).second) {
+        worklist.push_back(user);
+      }
+    }
+  }
+  return false;
+}
+
+// Returns true if `producer` is the root of a non-trivial elementwise compute
+// chain over a vectorizable number of elements that would lose vectorization if
+// fused into a gather's index computation.
+bool HasVectorizableElementwiseIndexChain(
+    const HloInstruction* producer,
+    bool (*is_expensive_fn)(const HloInstruction&)) {
+  if (!producer->IsElementwise() || producer->opcode() == HloOpcode::kFusion ||
+      producer->opcode() == HloOpcode::kCopy || !producer->shape().IsArray()) {
+    return false;
+  }
+  static constexpr int64_t kMinVectorizableElements = 64;
+  const int64_t target_elements = ShapeUtil::ElementsIn(producer->shape());
+  if (target_elements < kMinVectorizableElements) {
+    return false;
+  }
+
+  static constexpr int64_t kMinElementwiseOps = 4;
+  static constexpr int64_t kMaxVisitedOps = 32;
+  std::vector<const HloInstruction*> worklist = {producer};
+  absl::flat_hash_set<const HloInstruction*> visited = {producer};
+  int64_t compute_ops = 0;
+
+  while (!worklist.empty() && visited.size() <= kMaxVisitedOps) {
+    const HloInstruction* cur = worklist.back();
+    worklist.pop_back();
+    if (!cur->shape().IsArray() ||
+        ShapeUtil::ElementsIn(cur->shape()) != target_elements) {
+      continue;
+    }
+    if (cur->opcode() == HloOpcode::kBitcast ||
+        cur->opcode() == HloOpcode::kReshape) {
+      const HloInstruction* op = cur->operand(0);
+      if (visited.insert(op).second) {
+        worklist.push_back(op);
+      }
+      continue;
+    }
+    if (!cur->IsElementwise() || cur->opcode() == HloOpcode::kFusion) {
+      continue;
+    }
+    if (is_expensive_fn(*cur)) {
+      return true;
+    }
+    if (++compute_ops >= kMinElementwiseOps) {
+      return true;
+    }
+    for (const HloInstruction* op : cur->operands()) {
+      if (op->opcode() == HloOpcode::kConstant ||
+          op->opcode() == HloOpcode::kBroadcast ||
+          op->opcode() == HloOpcode::kParameter ||
+          op->opcode() == HloOpcode::kIota) {
+        continue;
+      }
+      if (visited.insert(op).second) {
+        worklist.push_back(op);
+      }
+    }
+  }
+  return false;
 }
 
 }  // namespace
@@ -499,6 +597,18 @@ FusionDecision CpuInstructionFusion::ShouldFuse(HloInstruction* consumer,
   if (producer->opcode() != HloOpcode::kFusion && is_expensive(*producer) &&
       ReusesOperandElements(consumer, operand_index)) {
     return FusionDecision::Forbid("Fusion is not profitable.");
+  }
+
+  // Do not fuse a non-trivial elementwise index computation into a gather:
+  // the gather's indirect load prevents LLVM from vectorizing the fused loop,
+  // de-vectorizing the entire index chain. Keeping the index chain in its own
+  // loop fusion allows SIMD vectorization while still fusing trivial index
+  // adjustments and post-gather elementwise consumers.
+  if (OperandFeedsGatherIndices(consumer, operand_index) &&
+      HasVectorizableElementwiseIndexChain(producer,
+                                           CpuInstructionFusion::IsExpensive)) {
+    return FusionDecision::Forbid(
+        "Don't fuse vectorizable elementwise index chain into gather.");
   }
 
   RETURN_IF_NOT_FUSIBLE(InstructionFusion::ShouldFuse(consumer, operand_index));
