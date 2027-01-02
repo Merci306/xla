@@ -369,8 +369,9 @@ ConfigAssigner::Options GetConfigAssignerOptions(
     const DebugOptions& debug_options, bool is_deviceless) {
   ConfigAssigner::Options options;
   options.allow_autotuning =
-      !debug_options.xla_gpu_deterministic_ops() &&
-      !debug_options.xla_gpu_exclude_nondeterministic_ops() &&
+      ((!debug_options.xla_gpu_deterministic_ops() &&
+        !debug_options.xla_gpu_exclude_nondeterministic_ops()) ||
+       debug_options.xla_gpu_autotune_deterministic_ops()) &&
       debug_options.xla_gpu_autotune_level() > 0 && !is_deviceless;
 
   // The flag covers GEMM tilings, so only the GEMM backends are listed to avoid
@@ -480,8 +481,9 @@ InstructionFilterFn GetShouldAssignConfigToInstructionFn(
 
   bool enable_fusion_autotuner =
       debug_options.xla_gpu_autotune_level() != 0 &&
-      !debug_options.xla_gpu_exclude_nondeterministic_ops() &&
-      !debug_options.xla_gpu_deterministic_ops() &&
+      ((!debug_options.xla_gpu_exclude_nondeterministic_ops() &&
+        !debug_options.xla_gpu_deterministic_ops()) ||
+       debug_options.xla_gpu_autotune_deterministic_ops()) &&
       debug_options.xla_gpu_experimental_enable_fusion_autotuner();
   int top_k_configs = debug_options.xla_gpu_fusion_autotune_top_k_configs();
 

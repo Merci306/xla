@@ -558,6 +558,7 @@ DebugOptions DefaultDebugOptionsIgnoringFlags() {
       DebugOptions::COLLECTIVE_KERNEL_ALL_REDUCE);
   opts.set_xla_gpu_unsupported_use_ragged_all_to_all_one_shot_kernel(true);
   opts.set_xla_gpu_experimental_enable_fusion_autotuner(true);
+  opts.set_xla_gpu_autotune_deterministic_ops(false);
   opts.set_xla_gpu_experimental_max_unroll_factor(32);
   opts.set_xla_gpu_experimental_pack_dot_operands_along_k_dimension(true);
   opts.set_xla_unsupported_crash_on_hlo_pass_fix_max_iterations(false);
@@ -2196,6 +2197,13 @@ void MakeDebugOptionsFlags(std::vector<tsl::Flag>* flag_list,
                       &DebugOptions::set_xla_gpu_exclude_nondeterministic_ops),
                   debug_options->xla_gpu_exclude_nondeterministic_ops(),
                   "Excludes non-deterministic ops from compiled executables."));
+    flag_list->push_back(tsl::Flag(
+        "xla_gpu_autotune_deterministic_ops",
+        bool_setter_for(&DebugOptions::set_xla_gpu_autotune_deterministic_ops),
+        debug_options->xla_gpu_autotune_deterministic_ops(),
+        "If true, allows timing-based autotuning among deterministic "
+        "candidates even when xla_gpu_deterministic_ops or "
+        "xla_gpu_exclude_nondeterministic_ops is enabled."));
     flag_list->push_back(tsl::Flag(
         "xla_gpu_disable_async_collectives",
         setter_for_xla_gpu_disable_async_collectives,

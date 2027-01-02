@@ -2280,7 +2280,15 @@ message DebugOptions {
   // zero padding and can disable some TMA loads.
   optional bool xla_gpu_unsupported_triton_poison_oob_loads = 605;
 
-  // Next id: 606
+  // If true, allows timing-based autotuning among deterministic candidate
+  // algorithms even when `xla_gpu_deterministic_ops` or
+  // `xla_gpu_exclude_nondeterministic_ops` is enabled. This separates runtime
+  // determinism (every compiled executable executes deterministically) from
+  // compile-time determinism (timing measurements may choose different
+  // deterministic kernels across compilations).
+  optional bool xla_gpu_autotune_deterministic_ops = 606;
+
+  // Next id: 607
 
   // Extra options to pass to the compilation backend (e.g. LLVM); specific
   // interpretation of these values is left to the backend.
