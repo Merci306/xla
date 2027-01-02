@@ -689,10 +689,23 @@ class MemoryUsageTracker {
   // ExtendRecomputeBlock.
   struct BlockRematState {
     int64_t memory_reduced = 0;
+    // Bytes of operands whose only remaining unfinished user is
+    // in_progress_item_. Extending these operands does not increase memory
+    // during in_progress_item_ (they are already live), but prevents them from
+    // being freed when EndInstruction() runs.
+    int64_t extended_in_progress_bytes = 0;
     bool zero_cost_move = true;
     absl::InlinedVector<const HloRematItem*, 16> items;
     absl::InlinedVector<BufferId, 16> extended_dead_buffers;
   };
+
+  // Returns true if rematerializing `block` (which extends one or more operands
+  // whose only remaining unfinished user is in_progress_item_) would cause live
+  // memory before the rematerialized block's placement point to exceed the
+  // current memory_usage_ at in_progress_item_.
+  bool WouldIncreasePeakForInProgressExtension(
+      absl::Span<HloRematItem* const> block,
+      const BlockRematState& state) const;
 
   // Incrementally evaluates whether appending item to the candidate block is
   // legal and updates state with net memory changes and required live range
@@ -1186,14 +1199,22 @@ bool MemoryUsageTracker::ExtendRecomputeBlock(const HloRematItem* item,
   }
 
   for (BufferId buffer_id : item->buffers_used) {
-    if (!IsCurrentlyLive(buffer_id) &&
+    const Buffer& buffer = buffers_.at(buffer_id);
+    const bool currently_live = IsCurrentlyLive(buffer_id);
+    const bool last_used_by_in_progress =
+        currently_live && buffer.unfinished_user_count == 1 &&
+        IsInUse(buffer_id);
+    if ((!currently_live || last_used_by_in_progress) &&
         !absl::c_linear_search(saved_buffers, buffer_id)) {
-      HloRematItem* defining_instruction =
-          buffers_.at(buffer_id).defining_instruction;
+      HloRematItem* defining_instruction = buffer.defining_instruction;
       if (!absl::c_linear_search(state->items, defining_instruction) &&
           !absl::c_linear_search(state->extended_dead_buffers, buffer_id)) {
         state->extended_dead_buffers.push_back(buffer_id);
-        state->memory_reduced -= AllocatedSize(buffer_id);
+        if (!currently_live) {
+          state->memory_reduced -= AllocatedSize(buffer_id);
+        } else {
+          state->extended_in_progress_bytes += AllocatedSize(buffer_id);
+        }
       }
     }
   }
@@ -1207,6 +1228,115 @@ bool MemoryUsageTracker::ExtendRecomputeBlock(const HloRematItem* item,
 
   state->items.push_back(item);
   return true;
+}
+
+bool MemoryUsageTracker::WouldIncreasePeakForInProgressExtension(
+    absl::Span<HloRematItem* const> block, const BlockRematState& state) const {
+  CHECK_NE(in_progress_item_, nullptr);
+  // Compute how many bytes are still freed when in_progress_item_ ends even
+  // after extending `state.extended_dead_buffers`.
+  int64_t still_freed_at_end = 0;
+  for (BufferId buf_id : in_progress_item_->buffers_used) {
+    if (buffers_.at(buf_id).unfinished_user_count == 1 &&
+        !absl::c_linear_search(state.extended_dead_buffers, buf_id)) {
+      still_freed_at_end += AllocatedSize(buf_id);
+    }
+  }
+  // Right after EndInstruction(in_progress_item_), live memory will be
+  // `memory_usage_ - headroom`. Any subsequent instruction before `block.remat`
+  // whose cumulative live delta exceeds `headroom` creates a peak strictly
+  // above the current `memory_usage_`.
+  const int64_t headroom = state.memory_reduced + still_freed_at_end;
+
+  absl::flat_hash_set<const HloRematItem*> block_set(block.begin(),
+                                                     block.end());
+  absl::flat_hash_set<const HloRematItem*> place_before;
+  for (HloRematItem* item : block) {
+    for (const HloRematItemUse& use : GetItemUses(item)) {
+      if (!use.user->placed) {
+        place_before.insert(use.user);
+      }
+    }
+    for (const HloInstruction* succ : item->instruction->control_successors()) {
+      const HloRematItem* succ_item = instruction_list_.GetItem(succ);
+      if (!succ_item->placed) {
+        place_before.insert(succ_item);
+      }
+    }
+    const int64_t remat_size = BytesUsedByBuffers(item, false);
+    for (const HloInstruction* operand : item->instruction->operands()) {
+      const HloRematItem* operand_item = instruction_list_.GetItem(operand);
+      if (options_.remat_algorithm == RematAlgorithm::kPeakPriority &&
+          BytesUsedByBuffers(operand_item, false) < remat_size) {
+        continue;
+      }
+      for (const HloInstruction* op_user : operand->users()) {
+        const HloRematItem* op_user_item = instruction_list_.GetItem(op_user);
+        if (!op_user_item->placed && !block_set.contains(op_user_item)) {
+          place_before.insert(op_user_item);
+        }
+      }
+    }
+  }
+  if (place_before.empty()) {
+    return true;
+  }
+
+  // Bound the lookahead window to keep candidate evaluation O(1).
+  constexpr int kMaxLookaheadSteps = 64;
+  absl::flat_hash_map<BufferId, int64_t> remaining_uses;
+  auto get_remaining_uses = [&](BufferId buf_id) -> int64_t& {
+    auto [it, inserted] = remaining_uses.try_emplace(buf_id, 0);
+    if (inserted) {
+      int64_t count = buffers_.at(buf_id).unfinished_user_count;
+      if (IsInUse(buf_id)) {
+        --count;
+      }
+      if (absl::c_linear_search(state.extended_dead_buffers, buf_id)) {
+        ++count;
+      }
+      it->second = count;
+    }
+    return it->second;
+  };
+
+  int64_t delta = 0;
+  int steps = 0;
+  HloRematItem* cursor = instruction_list_.next(in_progress_item_);
+  while (cursor != nullptr && !place_before.contains(cursor)) {
+    if (cursor->instruction->IsDead()) {
+      cursor = instruction_list_.next(cursor);
+      continue;
+    }
+    if (++steps > kMaxLookaheadSteps) {
+      return true;
+    }
+    delta += AllocatedSize(cursor);
+    if (delta > headroom) {
+      return true;
+    }
+    for (BufferId buf_id : cursor->buffers_used) {
+      int64_t& rem = get_remaining_uses(buf_id);
+      if (rem > 0 && --rem == 0) {
+        delta -= AllocatedSize(buf_id);
+      }
+    }
+    for (BufferId buf_id : cursor->buffers_defined) {
+      if (buffers_.at(buf_id).unfinished_user_count == 0) {
+        delta -= AllocatedSize(buf_id);
+      }
+    }
+    cursor = instruction_list_.next(cursor);
+  }
+  if (cursor == nullptr) {
+    return true;
+  }
+  // Account for re-allocating the rematerialized block's output at `cursor`.
+  int64_t remat_alloc = 0;
+  for (HloRematItem* item : block) {
+    remat_alloc = std::max(remat_alloc, AllocatedSize(item));
+  }
+  return delta + remat_alloc > headroom;
 }
 
 std::tuple<UsesList, UsesList> MemoryUsageTracker::GetPlacedAndUnplacedUsers(
@@ -2081,10 +2211,32 @@ MemoryUsageTracker::PickRematerializationCandidates(
 
     while (block.size() <= max_block_size) {
       ++effort;
+      const int64_t net_memory_reduced =
+          block_state.memory_reduced - block_state.extended_in_progress_bytes;
       if (block_state.memory_reduced > 0) {
-        int64_t cost = block_state.zero_cost_move
-                           ? 0
-                           : memory_limit_bytes / block_state.memory_reduced;
+        int64_t cost = std::numeric_limits<int64_t>::max();
+        if (net_memory_reduced >= 0) {
+          if (block_state.zero_cost_move &&
+              block_state.extended_in_progress_bytes == 0) {
+            cost = 0;
+          } else if (net_memory_reduced > 0) {
+            cost = memory_limit_bytes / net_memory_reduced;
+          } else {
+            // Reduces memory during in_progress_item_ without increasing live
+            // memory after it finishes, but prefer candidates that strictly
+            // reduce post-instruction memory.
+            cost = memory_limit_bytes;
+          }
+        } else if (!WouldIncreasePeakForInProgressExtension(block,
+                                                            block_state)) {
+          // Extending an operand last used by in_progress_item_ exceeds the
+          // immediate savings, but lookahead confirms it does not push peak
+          // memory above the current point before the rematerialized block
+          // runs.
+          cost = memory_limit_bytes < std::numeric_limits<int64_t>::max()
+                     ? memory_limit_bytes + 1
+                     : memory_limit_bytes;
+        }
         if (cost < best_cost) {
           VLOG(1) << "Found new best cost; from " << best_cost << " to " << cost
                   << " with strategy kRecompute on block of size "

@@ -3889,6 +3889,87 @@ ENTRY %entry {
   ExpectNoReadAfterOverwrite(true_branch, "h", "dus_fusion");
 }
 
+// Rematerializing a small instruction (e.g., a weight gradient) whose operand
+// is only still live because the in-progress instruction is reading it for the
+// last time must charge for extending that operand's lifetime (issue #56206).
+// Otherwise remat moves the small instruction to the end of the schedule,
+// keeping every large upstream gradient live and nearly doubling peak memory.
+TEST_P(RematWithAliasInfoTest,
+       DoesNotExtendOperandLastUsedByInProgressInstruction) {
+  const std::string hlo_string = R"hlo(
+HloModule dense_backward_remat, is_scheduled=true
+
+ENTRY %main {
+  %x = f32[1024,32]{1,0} parameter(0)
+  %a0 = f32[1024,32]{1,0} custom-call(%x), custom_call_target="Fwd0"
+  %a1 = f32[1024,32]{1,0} custom-call(%a0), custom_call_target="Fwd1"
+  %a2 = f32[1024,32]{1,0} custom-call(%a1), custom_call_target="Fwd2"
+  %a3 = f32[1024,32]{1,0} custom-call(%a2), custom_call_target="Fwd3"
+
+  %g3 = f32[1024,32]{1,0} custom-call(%a3), custom_call_target="Grad3"
+  %dx2 = f32[1024,32]{1,0} custom-call(%g3), custom_call_target="Dx2"
+  %dw3 = f32[32,32]{1,0} dot(%a2, %dx2), lhs_contracting_dims={0}, rhs_contracting_dims={0}
+
+  %g2 = f32[1024,32]{1,0} custom-call(%a2, %dx2), custom_call_target="Grad2"
+  %dx1 = f32[1024,32]{1,0} custom-call(%g2), custom_call_target="Dx1"
+  %dw2 = f32[32,32]{1,0} dot(%a1, %dx1), lhs_contracting_dims={0}, rhs_contracting_dims={0}
+
+  %g1 = f32[1024,32]{1,0} custom-call(%a1, %dx1), custom_call_target="Grad1"
+  %dx0 = f32[1024,32]{1,0} custom-call(%g1), custom_call_target="Dx0"
+  %dw1 = f32[32,32]{1,0} dot(%a0, %dx0), lhs_contracting_dims={0}, rhs_contracting_dims={0}
+
+  %g0 = f32[1024,32]{1,0} custom-call(%a0, %dx0), custom_call_target="Grad0"
+  %dw0 = f32[32,32]{1,0} dot(%x, %g0), lhs_contracting_dims={0}, rhs_contracting_dims={0}
+
+  ROOT %out = f32[128,32]{1,0} concatenate(%dw0, %dw1, %dw2, %dw3), dimensions={0}
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  HloRematerialization::RematerializationSizes sizes;
+  // Original peak is at %dx2: a0, a1, a2, g3, dx2 (5 * 128 KiB = 640 KiB)
+  // plus dw3 (4 KiB) = 644 KiB (parameters excluded). Set the limit slightly
+  // below original peak so rematerialization triggers, even though custom-calls
+  // cannot be recomputed to fit below the limit.
+  ASSERT_OK_AND_ASSIGN(
+      bool changed,
+      Run(module.get(), /*memory_limit_bytes=*/600 * 1024,
+          /*block_size_limit=*/1, &sizes));
+  (void)changed;
+  EXPECT_LE(sizes.after_bytes, sizes.before_bytes)
+      << "before=" << sizes.before_bytes << " after=" << sizes.after_bytes;
+}
+
+// When an instruction's output is larger than an operand whose last user is the
+// in-progress instruction, rematerialization is still profitable and allowed.
+TEST_P(RematWithAliasInfoTest,
+       RematerializesWhenOutputExceedsInProgressLastUsedOperand) {
+  const std::string hlo_string = R"hlo(
+HloModule profitable_remat_past_last_use, is_scheduled=true
+
+ENTRY %main {
+  %x = f32[1024]{0} parameter(0)
+  %small = f32[2048]{0} custom-call(%x), custom_call_target="Small"
+  %big = f32[8,2048]{1,0} broadcast(%small), dimensions={1}
+  %peak = f32[8,2048]{1,0} custom-call(%small), custom_call_target="Peak"
+  %mid = f32[8,2048]{1,0} custom-call(%peak), custom_call_target="Mid"
+  ROOT %out = f32[8,2048]{1,0} add(%big, %mid)
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  HloRematerialization::RematerializationSizes sizes;
+  // Before remat: at %peak, live = small (8 KiB) + big (64 KiB) + peak (64 KiB)
+  // = 136 KiB; at %mid, live = big (64 KiB) + peak (64 KiB) + mid (64 KiB) =
+  // 192 KiB. Rematerializing %big past %peak keeps %small (8 KiB) live instead
+  // of %big (64 KiB), saving 56 KiB at %mid!
+  ASSERT_OK_AND_ASSIGN(
+      bool changed,
+      Run(module.get(), /*memory_limit_bytes=*/160 * 1024,
+          /*block_size_limit=*/1, &sizes));
+  EXPECT_TRUE(changed);
+  EXPECT_LT(sizes.after_bytes, sizes.before_bytes)
+      << "before=" << sizes.before_bytes << " after=" << sizes.after_bytes;
+}
+
 INSTANTIATE_TEST_SUITE_P(
     Algorithms, RematWithAliasInfoTest,
     ::testing::Values(HloRematerialization::RematAlgorithm::kAlwaysRemat,
