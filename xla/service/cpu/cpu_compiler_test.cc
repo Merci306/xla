@@ -435,6 +435,68 @@ TEST_F(CpuCompilerTest, VerySmallGemmCompiledAsLoopFusion) {
   EXPECT_TRUE(Run(kHlo, /*run_hlo_passes=*/true));
 }
 
+TEST_F(CpuCompilerBufferAssignmentTest,
+       FsdpAllGatherLayerStackBoundsTemporaryMemory) {
+  // Models an 8-device FSDP 24-layer stack (issue #50284): each layer
+  // all-gathers a 4 MiB weight `f32[1024, 1024]` from a 512 KiB shard
+  // `f32[128, 1024]` and applies a matmul + tanh. Under BFS scheduling, all 24
+  // gathered weights are live at once (~96 MiB temp); memory-aware scheduling
+  // keeps only 1-2 gathered weights live (~4-8 MiB temp).
+  constexpr int kLayers = 24;
+  std::string hlo = "HloModule fsdp_stack, replica_count=8\nENTRY main {\n";
+  hlo += "  x = f32[64,1024]{1,0} parameter(0)\n";
+  for (int i = 0; i < kLayers; ++i) {
+    hlo += "  w" + std::to_string(i) + " = f32[128,1024]{1,0} parameter(" +
+           std::to_string(i + 1) + ")\n";
+  }
+  std::string cur = "x";
+  for (int i = 0; i < kLayers; ++i) {
+    std::string is = std::to_string(i);
+    hlo += "  ag" + is + " = f32[1024,1024]{1,0} all-gather(w" + is +
+           "), replica_groups={{0,1,2,3,4,5,6,7}}, dimensions={0}\n";
+    hlo += "  dot" + is + " = f32[64,1024]{1,0} dot(" + cur + ", ag" + is +
+           "), lhs_contracting_dims={1}, rhs_contracting_dims={0}\n";
+    hlo += "  h" + is + " = f32[64,1024]{1,0} tanh(dot" + is + ")\n";
+    cur = "h" + is;
+  }
+  hlo += "  ROOT out = f32[64,1024]{1,0} copy(" + cur + ")\n}\n";
+
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo));
+  CpuCompiler compiler;
+
+  // Verify default scheduler avoids holding all 24 gathered weights live.
+  ASSERT_OK_AND_ASSIGN(auto schedule, compiler.CreateHloSchedule(*module));
+  ASSERT_OK(module->set_schedule(std::move(schedule)));
+  ASSERT_OK_AND_ASSIGN(auto assignment,
+                       compiler.CreateBufferAssignment(*module));
+  const int64_t default_temp_bytes =
+      assignment->GetStats().preallocated_temp_allocation_bytes;
+
+  // Explicit CONCURRENCY_OPTIMIZED still uses BFS (all 24 weights live).
+  ASSERT_OK_AND_ASSIGN(auto bfs_module, ParseAndReturnVerifiedModule(hlo));
+  bfs_module->mutable_config()
+      .mutable_debug_options()
+      .set_xla_cpu_scheduler_type(
+          DebugOptions::CPU_SCHEDULER_TYPE_CONCURRENCY_OPTIMIZED);
+  ASSERT_OK_AND_ASSIGN(auto bfs_schedule,
+                       compiler.CreateHloSchedule(*bfs_module));
+  ASSERT_OK(bfs_module->set_schedule(std::move(bfs_schedule)));
+  ASSERT_OK_AND_ASSIGN(auto bfs_assignment,
+                       compiler.CreateBufferAssignment(*bfs_module));
+  const int64_t bfs_temp_bytes =
+      bfs_assignment->GetStats().preallocated_temp_allocation_bytes;
+
+  constexpr int64_t kOneWeightBytes = 4LL * 1024 * 1024;
+  EXPECT_GE(bfs_temp_bytes, 20 * kOneWeightBytes)
+      << "bfs_temp_bytes=" << bfs_temp_bytes;
+  EXPECT_LE(default_temp_bytes, 2 * kOneWeightBytes)
+      << "default_temp_bytes=" << default_temp_bytes
+      << " bfs_temp_bytes=" << bfs_temp_bytes;
+  EXPECT_LT(default_temp_bytes * 10, bfs_temp_bytes)
+      << "default_temp_bytes=" << default_temp_bytes
+      << " bfs_temp_bytes=" << bfs_temp_bytes;
+}
+
 }  // namespace
 }  // namespace cpu
 }  // namespace xla

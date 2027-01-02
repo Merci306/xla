@@ -2144,14 +2144,40 @@ CpuCompiler::LoadAotCompilationResult(
                                                 LoadFunctionLibraryWithOrc);
 }
 
+namespace {
+
+// Returns true if the module contains all-gather collectives. Under
+// breadth-first scheduling, all-gathers at the start of independent layers
+// (such as FSDP weights) are scheduled ahead of all compute, keeping every
+// gathered tensor live simultaneously.
+bool HasAllGatherCollective(const HloModule& module) {
+  for (const HloComputation* computation : module.MakeNonfusionComputations()) {
+    for (const HloInstruction* instruction : computation->instructions()) {
+      if (instruction->opcode() == HloOpcode::kAllGather ||
+          instruction->opcode() == HloOpcode::kAllGatherStart) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+}  // namespace
+
 absl::StatusOr<HloSchedule> CpuCompiler::CreateHloSchedule(
     HloModule& hlo_module) const {
   CpuAliasInfo alias_info;
+  const DebugOptions::CpuSchedulerType scheduler_type =
+      hlo_module.config().debug_options().xla_cpu_scheduler_type();
+  const bool use_memory_scheduler =
+      scheduler_type == DebugOptions::CPU_SCHEDULER_TYPE_MEMORY_OPTIMIZED ||
+      (scheduler_type == DebugOptions::CPU_SCHEDULER_TYPE_DEFAULT &&
+       HasAllGatherCollective(hlo_module));
   auto scheduler =
-      hlo_module.config().debug_options().xla_cpu_scheduler_type() ==
-              DebugOptions::CPU_SCHEDULER_TYPE_MEMORY_OPTIMIZED
-          ? std::make_unique<DFSMemoryScheduler>(&alias_info,
-                                                 BufferSizeBytesFunction())
+      use_memory_scheduler
+          ? std::unique_ptr<ModuleSchedulerAlgorithm>(
+                std::make_unique<DFSMemoryScheduler>(&alias_info,
+                                                     BufferSizeBytesFunction()))
           : std::unique_ptr<ModuleSchedulerAlgorithm>(
                 std::make_unique<BFScheduler>(&alias_info,
                                               BufferSizeBytesFunction()));
