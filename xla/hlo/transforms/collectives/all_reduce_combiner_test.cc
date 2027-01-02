@@ -435,5 +435,70 @@ TEST_F(AllReduceCombinerTest, DoNotCombineOpWithSchedulingAnnotation) {
                         op::AllReduce(op::Parameter(1))));
 }
 
+TEST_F(AllReduceCombinerTest, CombinesSmallerOpsAfterThresholdOverflow) {
+  // Reproducer for issue #51444: A (8 MiB) + B (24 MiB) exceeds the 30 MiB
+  // threshold, but A (8 MiB) + C (8 MiB) fits and must be combined rather than
+  // stopping at B.
+  constexpr absl::string_view kHlo = R"(
+HloModule m, replica_count=2
+
+add {
+  lhs = f32[] parameter(0)
+  rhs = f32[] parameter(1)
+  ROOT sum = f32[] add(lhs, rhs)
+}
+
+ENTRY main {
+  pa = f32[2097152] parameter(0)
+  pb = f32[6291456] parameter(1)
+  pc = f32[2097152] parameter(2)
+  a = f32[2097152] all-reduce(pa), replica_groups={{0,1}}, to_apply=add
+  b = f32[6291456] all-reduce(pb), replica_groups={{0,1}}, to_apply=add
+  c = f32[2097152] all-reduce(pc), replica_groups={{0,1}}, to_apply=add
+  ROOT out = (f32[2097152], f32[6291456], f32[2097152]) tuple(a, b, c)
+}
+)";
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                          ParseAndReturnVerifiedModule(kHlo));
+  AllReduceCombiner combine(/*combine_threshold_in_bytes=*/30 * 1024 * 1024,
+                            kMaxCombineCount);
+  ASSERT_EQ(AllReduceCount(*module), 3);
+  EXPECT_THAT(combine.Run(module.get()), absl_testing::IsOkAndHolds(true));
+  EXPECT_EQ(AllReduceCount(*module), 2);
+}
+
+TEST_F(AllReduceCombinerTest,
+       DoesNotCombineDependentOpAfterThresholdOverflow) {
+  // Even when skipping oversized B (24 MiB), C depends on A through B and must
+  // not be combined with A.
+  constexpr absl::string_view kHlo = R"(
+HloModule m, replica_count=2
+
+add {
+  lhs = f32[] parameter(0)
+  rhs = f32[] parameter(1)
+  ROOT sum = f32[] add(lhs, rhs)
+}
+
+ENTRY main {
+  pa = f32[2097152] parameter(0)
+  pb = f32[6291456] parameter(1)
+  a = f32[2097152] all-reduce(pa), replica_groups={{0,1}}, to_apply=add
+  b = f32[6291456] all-reduce(pb), replica_groups={{0,1}}, to_apply=add,
+      control-predecessors={a}
+  b_slice = f32[2097152] slice(b), slice={[0:2097152]}
+  c = f32[2097152] all-reduce(b_slice), replica_groups={{0,1}}, to_apply=add
+  ROOT out = (f32[2097152], f32[6291456], f32[2097152]) tuple(a, b, c)
+}
+)";
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                          ParseAndReturnVerifiedModule(kHlo));
+  AllReduceCombiner combine(/*combine_threshold_in_bytes=*/30 * 1024 * 1024,
+                            kMaxCombineCount);
+  ASSERT_EQ(AllReduceCount(*module), 3);
+  EXPECT_THAT(combine.Run(module.get()), absl_testing::IsOkAndHolds(false));
+  EXPECT_EQ(AllReduceCount(*module), 3);
+}
+
 }  // namespace
 }  // namespace xla

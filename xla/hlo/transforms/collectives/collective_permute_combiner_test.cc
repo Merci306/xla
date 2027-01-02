@@ -140,10 +140,10 @@ TEST_F(CollectivePermuteCombinerTest, RespectThreshold) {
   module->AddEntryComputation(b.Build());
 
   // Run the CollectivePermute combiner optimization pass with threshold less
-  // than the combined size of the collective permute ops so that the
-  // combination cannot occur.
+  // than the combined size of any two collective permute ops so that no
+  // combination can occur.
   {
-    CollectivePermuteCombiner combine((2 + 10) * 1024 - 1, kMaxCombineCount);
+    CollectivePermuteCombiner combine((2 + 7) * 1024 - 1, kMaxCombineCount);
     ASSERT_EQ(CollectivePermuteCount(*module), inputs.size());
     TF_ASSERT_OK_AND_ASSIGN(bool changed, combine.Run(module.get()));
     EXPECT_EQ(CollectivePermuteCount(*module), inputs.size());
@@ -159,6 +159,26 @@ TEST_F(CollectivePermuteCombinerTest, RespectThreshold) {
     EXPECT_EQ(CollectivePermuteCount(*module), 1);
     EXPECT_TRUE(changed);
   }
+}
+
+TEST_F(CollectivePermuteCombinerTest, CombinesSmallerOpsAfterThresholdOverflow) {
+  auto module = CreateNewVerifiedModule();
+
+  HloComputation::Builder b(TestName());
+  std::vector<HloInstruction*> inputs;
+  std::vector<std::pair<int64_t, int64_t>> source_target_pairs{
+      {0, 1}, {1, 2}, {2, 3}};
+  CHECK_NOTNULL(
+      MakeCollectivePermutes({2, 10, 7}, &inputs, source_target_pairs, &b));
+  module->AddEntryComputation(b.Build());
+
+  // 2 KiB + 10 KiB exceeds the threshold, but 2 KiB + 7 KiB fits and should
+  // be combined while leaving the 10 KiB op separate.
+  CollectivePermuteCombiner combine((2 + 10) * 1024 - 1, kMaxCombineCount);
+  ASSERT_EQ(CollectivePermuteCount(*module), 3);
+  TF_ASSERT_OK_AND_ASSIGN(bool changed, combine.Run(module.get()));
+  EXPECT_TRUE(changed);
+  EXPECT_EQ(CollectivePermuteCount(*module), 2);
 }
 
 // Tests that dependent collective permutes are not combined.

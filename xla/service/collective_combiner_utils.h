@@ -154,8 +154,8 @@ absl::StatusOr<bool> CombineInstructionsByKey(
       }
 
       if (to_combine_bytes + instruction_bytes > combine_threshold_bytes) {
-        VLOG(1) << "Combined size threshold exceeded.";
-        break;
+        VLOG(1) << "Combined size threshold exceeded, skipping.";
+        continue;
       }
 
       // We can't combine dependent instructions.
