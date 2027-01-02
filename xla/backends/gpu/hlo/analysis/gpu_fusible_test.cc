@@ -1862,6 +1862,147 @@ ENTRY main {
   }
 }
 
+TEST_F(GpuFusibleTest, ComputeLoopFusionConfigWideTypes) {
+  // Reproducer for #50467: 128-bit elements (c128) already fill a full 128-bit
+  // vector load on pre-Blackwell / pre-CUDA-12.9 GPUs, so unrolling beyond 1
+  // cannot widen loads and only increases register pressure. Similarly, 64-bit
+  // elements (c64, f64) cap at 2x for 128-bit loads (4x for 256-bit on B200+).
+  ASSERT_OK_AND_ASSIGN(auto c128_module, ParseAndReturnVerifiedModule(R"(
+HloModule m
+
+ENTRY main {
+  p0 = c128[2048,1024]{1,0} parameter(0)
+  ROOT res = c128[2048,1024]{1,0} negate(p0)
+}
+)"));
+  const HloInstruction& c128_root =
+      *c128_module->entry_computation()->root_instruction();
+  EXPECT_EQ(ComputeLoopFusionConfig(
+                HloFusionAnalysis::Create(
+                    c128_root, DeviceInfoForCc(8, 0, /*with_cuda_129=*/false)),
+                c128_root.shape()),
+            1);
+  EXPECT_EQ(ComputeLoopFusionConfig(
+                HloFusionAnalysis::Create(
+                    c128_root, TestGpuDeviceInfo::H100SXMDeviceInfo()),
+                c128_root.shape()),
+            1);
+  EXPECT_EQ(ComputeLoopFusionConfig(
+                HloFusionAnalysis::Create(
+                    c128_root, TestGpuDeviceInfo::AMDMI300DeviceInfo()),
+                c128_root.shape()),
+            1);
+  EXPECT_EQ(ComputeLoopFusionConfig(
+                HloFusionAnalysis::Create(c128_root, B200WithCUDA129()),
+                c128_root.shape()),
+            2);
+
+  // Multi-output c128 select with a narrow pred condition must also stay at 1.
+  ASSERT_OK_AND_ASSIGN(auto c128_mof_module, ParseAndReturnVerifiedModule(R"(
+HloModule m
+
+fused_select {
+  cond = pred[2048,1024]{1,0} parameter(0)
+  y0 = c128[2048,1024]{1,0} parameter(1)
+  y1 = c128[2048,1024]{1,0} parameter(2)
+  f0 = c128[2048,1024]{1,0} parameter(3)
+  f1 = c128[2048,1024]{1,0} parameter(4)
+  sel0 = c128[2048,1024]{1,0} select(cond, y0, y1)
+  sel1 = c128[2048,1024]{1,0} select(cond, f0, f1)
+  ROOT res = (c128[2048,1024]{1,0}, c128[2048,1024]{1,0}) tuple(sel0, sel1)
+}
+
+ENTRY main {
+  cond = pred[2048,1024]{1,0} parameter(0)
+  y0 = c128[2048,1024]{1,0} parameter(1)
+  y1 = c128[2048,1024]{1,0} parameter(2)
+  f0 = c128[2048,1024]{1,0} parameter(3)
+  f1 = c128[2048,1024]{1,0} parameter(4)
+  ROOT res = (c128[2048,1024]{1,0}, c128[2048,1024]{1,0}) fusion(cond, y0, y1, f0, f1), kind=kLoop, calls=fused_select
+}
+)"));
+  const HloInstruction& c128_mof_root =
+      *c128_mof_module->entry_computation()->root_instruction();
+  EXPECT_EQ(
+      ComputeLoopFusionConfig(HloFusionAnalysis::Create(
+          c128_mof_root, DeviceInfoForCc(8, 0, /*with_cuda_129=*/false))),
+      1);
+
+  for (absl::string_view type : {"c64", "f64"}) {
+    SCOPED_TRACE(type);
+    ASSERT_OK_AND_ASSIGN(
+        auto wide64_module,
+        ParseAndReturnVerifiedModule(absl::Substitute(R"(
+HloModule m
+
+ENTRY main {
+  p0 = $0[2048,1024]{1,0} parameter(0)
+  ROOT res = $0[2048,1024]{1,0} negate(p0)
+}
+)",
+                                                      type)));
+    const HloInstruction& wide64_root =
+        *wide64_module->entry_computation()->root_instruction();
+    EXPECT_EQ(
+        ComputeLoopFusionConfig(
+            HloFusionAnalysis::Create(
+                wide64_root, DeviceInfoForCc(8, 0, /*with_cuda_129=*/false)),
+            wide64_root.shape()),
+        2);
+    EXPECT_EQ(ComputeLoopFusionConfig(
+                  HloFusionAnalysis::Create(
+                      wide64_root, TestGpuDeviceInfo::H100SXMDeviceInfo()),
+                  wide64_root.shape()),
+              2);
+    EXPECT_EQ(ComputeLoopFusionConfig(
+                  HloFusionAnalysis::Create(wide64_root, B200WithCUDA129()),
+                  wide64_root.shape()),
+              4);
+  }
+}
+
+TEST_F(GpuFusibleTest, ComputeLoopFusionConfigRespectsMaxUnrollFactorFlag) {
+  HloModuleConfig config_cap1 = GetModuleConfigForTest();
+  config_cap1.mutable_debug_options()
+      .set_xla_gpu_experimental_max_unroll_factor(1);
+  ASSERT_OK_AND_ASSIGN(auto f32_module, ParseAndReturnVerifiedModule(R"(
+HloModule m
+
+ENTRY main {
+  p0 = f32[2048,1024]{1,0} parameter(0)
+  ROOT res = f32[2048,1024]{1,0} negate(p0)
+}
+)",
+                                                                     config_cap1));
+  const HloInstruction& f32_root =
+      *f32_module->entry_computation()->root_instruction();
+  EXPECT_EQ(ComputeLoopFusionConfig(
+                HloFusionAnalysis::Create(
+                    f32_root, DeviceInfoForCc(8, 0, /*with_cuda_129=*/false)),
+                f32_root.shape()),
+            1);
+
+  HloModuleConfig config_cap2 = GetModuleConfigForTest();
+  config_cap2.mutable_debug_options()
+      .set_xla_gpu_experimental_max_unroll_factor(2);
+  ASSERT_OK_AND_ASSIGN(auto f16_module, ParseAndReturnVerifiedModule(R"(
+HloModule m
+
+ENTRY main {
+  p0 = f16[2048,1024]{1,0} parameter(0)
+  ROOT res = f16[2048,1024]{1,0} negate(p0)
+}
+)",
+                                                                     config_cap2));
+  const HloInstruction& f16_root =
+      *f16_module->entry_computation()->root_instruction();
+  EXPECT_EQ(ComputeLoopFusionConfig(
+                HloFusionAnalysis::Create(
+                    f16_root, TestGpuDeviceInfo::H100SXMDeviceInfo()),
+                f16_root.shape()),
+            2);
+}
+
 TEST_F(GpuFusibleTest, FourBitTypeUnrolled16or32xOnBlackwell) {
   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"(
 e {

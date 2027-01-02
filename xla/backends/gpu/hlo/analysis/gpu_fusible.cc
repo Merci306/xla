@@ -147,6 +147,33 @@ bool HasAnyTiledTransposeRoot(const HloComputation& computation) {
                         });
 }
 
+int64_t MaxNonScalarDtypeBits(const HloFusionAnalysis& analysis) {
+  // Do not unroll sub-byte types further for now.
+  int64_t max_dtype_bits = 8;
+  auto update_max_bits = [&](const Shape& shape, bool skip_scalars) {
+    ShapeUtil::ForEachLeafShape(
+        shape, [&](const Shape& subshape, const ShapeIndex&) {
+          if (!subshape.IsArray()) {
+            return;
+          }
+          if (skip_scalars && ShapeUtil::IsEffectiveScalar(subshape)) {
+            return;
+          }
+          max_dtype_bits = std::max(
+              max_dtype_bits, static_cast<int64_t>(primitive_util::StorageBitWidth(
+                                  subshape.element_type())));
+        });
+  };
+  for (const HloInstruction* param : analysis.fusion().GetParameters()) {
+    // Scalars, e.g. dynamic-slice indices, don't need wide loads.
+    update_max_bits(param->shape(), /*skip_scalars=*/true);
+  }
+  for (const HloInstructionAdaptor& root : analysis.fusion_roots()) {
+    update_max_bits(root.instruction().shape(), /*skip_scalars=*/false);
+  }
+  return max_dtype_bits;
+}
+
 }  // namespace
 
 int64_t MaxUnrollFactor(const HloFusionAnalysis* analysis) {
@@ -180,13 +207,26 @@ int64_t MaxUnrollFactor(const HloFusionAnalysis* analysis) {
   // improvements.
   constexpr int kMaxNumOutputsForFullUnrolling = 1;
   // On PTX level, we can efficiently vectorize up to 128/256 bits (v4/v8.b32).
-  // So we allow aggressive unrolling for narrow types to reach this width.
+  // So we allow aggressive unrolling for narrow types to reach this width, and
+  // avoid unrolling wide types (e.g. complex128, complex64, f64) beyond what
+  // can be vectorized into a single wide load/store.
   const int64_t max_vector_bit_width =
       (analysis->device_info().cuda_compute_capability().IsAtLeastBlackwell() &&
        analysis->device_info().compile_time_toolkit_version() >=
            stream_executor::SemanticVersion(12, 9, 0))
           ? 256
           : 128;
+  const int64_t max_dtype_bits = MaxNonScalarDtypeBits(*analysis);
+  const int64_t flag_max_unroll_factor =
+      analysis->fusion_root_count() > 0 &&
+              analysis->fusion_root(0).instruction().GetModule() != nullptr
+          ? static_cast<int64_t>(analysis->fusion_root(0)
+                                     .instruction()
+                                     .GetModule()
+                                     ->config()
+                                     .debug_options()
+                                     .xla_gpu_experimental_max_unroll_factor())
+          : 0;
   const int max_bits_for_aggressive_unrolling =
       max_vector_bit_width / kDefaultUnrollFactor;
   const auto& cc = analysis->device_info().cuda_compute_capability();
@@ -207,35 +247,10 @@ int64_t MaxUnrollFactor(const HloFusionAnalysis* analysis) {
           [](HloInstructionAdaptor node) {
             return node.opcode() == HloOpcode::kReduce;
           })) {
-    // Do not unroll sub-byte types further for now.
-    int64_t max_dtype_bits = 8;
-    for (const HloInstruction* param : analysis->fusion().GetParameters()) {
-      // Scalars, e.g. dynamic-slice indices, don't need wide loads.
-      if (ShapeUtil::IsEffectiveScalar(param->shape())) {
-        continue;
-      }
-      max_dtype_bits = std::max(
-          max_dtype_bits, static_cast<int64_t>(primitive_util::StorageBitWidth(
-                              param->shape().element_type())));
-    }
-    for (const HloInstructionAdaptor& root : analysis->fusion_roots()) {
-      max_dtype_bits = std::max(
-          max_dtype_bits, static_cast<int64_t>(primitive_util::StorageBitWidth(
-                              root.instruction().shape().element_type())));
-    }
-
-    int64_t max_unroll_factor =
-        static_cast<int64_t>(analysis->fusion_root(0)
-                                 .instruction()
-                                 .GetModule()
-                                 ->config()
-                                 .debug_options()
-                                 .xla_gpu_experimental_max_unroll_factor());
     // Guard against bad flag values, e.g. due to DebugOptions not constructed
     // via flag parsing.
-    if (max_unroll_factor < 1) {
-      max_unroll_factor = 1;
-    }
+    int64_t max_unroll_factor =
+        flag_max_unroll_factor < 1 ? 1 : flag_max_unroll_factor;
     int64_t unroll_factor =
         std::min(max_unroll_factor, max_vector_bit_width / max_dtype_bits);
     unroll_factor =
@@ -254,7 +269,14 @@ int64_t MaxUnrollFactor(const HloFusionAnalysis* analysis) {
     // factor 8. The condition above with
     // `smallest_output_dtype_bits < max_bits_for_aggressive_unrolling` also
     // makes sure that normally, we do want to unroll by at least a factor of 8.
-    unroll_factor = std::max(unroll_factor, int64_t{8});
+    // Still honor an explicit smaller cap when requested via the flag.
+    int64_t min_aggressive_unroll =
+        flag_max_unroll_factor > 0
+            ? std::min<int64_t>(
+                  8,
+                  absl::bit_floor(static_cast<uint64_t>(flag_max_unroll_factor)))
+            : 8;
+    unroll_factor = std::max(unroll_factor, min_aggressive_unroll);
 
     // Heuristic: strided loads get more expensive with more elements per
     // thread, so limit the store of a thread to 64 bits or 4 elements.
@@ -269,11 +291,25 @@ int64_t MaxUnrollFactor(const HloFusionAnalysis* analysis) {
         ContainsConcatWithShortOperands(
             analysis->fusion(),
             unroll_factor * analysis->device_info().threads_per_warp())) {
-      return kDefaultUnrollFactor;
+      unroll_factor = std::min<int64_t>(unroll_factor, kDefaultUnrollFactor);
+    }
+    if (flag_max_unroll_factor > 0) {
+      unroll_factor = std::min<int64_t>(
+          unroll_factor,
+          absl::bit_floor(static_cast<uint64_t>(flag_max_unroll_factor)));
     }
     return unroll_factor;
   }
-  return kDefaultUnrollFactor;
+  int64_t unroll_factor = std::min<int64_t>(
+      kDefaultUnrollFactor,
+      std::max<int64_t>(1, max_vector_bit_width / max_dtype_bits));
+  unroll_factor = absl::bit_floor(static_cast<uint64_t>(unroll_factor));
+  if (flag_max_unroll_factor > 0) {
+    unroll_factor = std::min<int64_t>(
+        unroll_factor,
+        absl::bit_floor(static_cast<uint64_t>(flag_max_unroll_factor)));
+  }
+  return unroll_factor;
 }
 
 bool IsPhysicallyTransposing(const HloInstruction& instr) {
